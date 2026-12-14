@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use sixm_launcher_core::runtime::larp::{GIMZZY_MARK, PROGRAM, TITLE_EXE};
+use sixm_launcher_core::runtime::larp::{GIMZZY_MARK, PROGRAM, TITLE_EXE, ZLARP_MARKS};
 use sixm_launcher_core::{Effect, Event, Launcher, Level};
 
 /// The stand-in, built by cargo for these tests.
@@ -142,12 +142,34 @@ fn no_runtime_is_used_until_one_is_chosen() {
             Some(Level::Warn)
         );
         world.launcher.exec("runtime use steam").await;
-        assert!(world.has("steam is not a runtime this launcher knows. Known: larp, gimzzy"));
+        assert!(world.has("steam is not a runtime this launcher knows. Known: larp, gimzzy, zlarp"));
         world.launcher.exec("runtime profile series-x").await;
         assert!(world.has("Choose a runtime first"));
         world.launcher.exec("runtime help").await;
-        assert!(world.has("runtime use larp|gimzzy|none"));
+        assert!(world.has("runtime use larp|gimzzy|zlarp|none"));
         assert!(!world.launcher.runtime_running());
+    });
+}
+
+#[test]
+fn zlarp_is_available_as_a_hook_runtime() {
+    run(async {
+        let world = World::new("zlarp");
+        std::fs::write(world.root.join(ZLARP_MARKS[0]), b"{}").unwrap();
+        assert_eq!(
+            world.launcher.exec("runtime use zlarp").await,
+            Effect::Settings
+        );
+        world
+            .launcher
+            .exec(&format!("runtime path {}", world.root.display()))
+            .await;
+        world
+            .launcher
+            .exec(&format!("runtime game {}", world.game.display()))
+            .await;
+        world.launcher.exec("runtime").await;
+        assert!(world.has("zlarp (SixM hook): found at"), "{}", world.all());
     });
 }
 
@@ -216,11 +238,11 @@ fn a_runtime_is_found_checked_started_and_logged() {
         assert_eq!(summary.version, "v1.3.0");
         assert_eq!(
             summary.known.iter().map(|k| k.id).collect::<Vec<_>>(),
-            ["larp", "gimzzy"]
+            ["larp", "gimzzy", "zlarp"]
         );
         let mut changed = summary.settings.clone();
         changed.game_dir = world.dir.join("nowhere").display().to_string();
-        let summary = world.launcher.save_runtime(changed);
+        let summary = world.launcher.save_runtime(changed).unwrap();
         assert!(!summary.ready && summary.blocks.len() == 1, "{summary:?}");
         assert_eq!(
             world.launcher.settings().runtime.game_dir,
@@ -232,12 +254,48 @@ fn a_runtime_is_found_checked_started_and_logged() {
         assert_eq!(logs.len(), 1, "{logs:?}");
         let log = std::fs::read_to_string(&logs[0]).unwrap();
         assert!(log.starts_with("# started by the SixM launcher:"), "{log}");
-        assert!(log.contains("# LARP_NO_MODS=1"));
+        assert!(!log.contains("# LARP_NO_MODS=1"));
+        let config: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(world.root.join("larp-launch.json")).unwrap())
+                .unwrap();
+        assert_eq!(config["noMods"], true);
         assert!(log.contains("stand-in: a line on the error stream"));
         // The runtime's own folders were made; nothing was written to the game folder.
         assert!(world.root.join("cache").is_dir() && world.root.join("data").is_dir());
         let in_game: Vec<_> = std::fs::read_dir(&world.game).unwrap().flatten().collect();
         assert_eq!(in_game.len(), 1);
+    });
+}
+
+#[test]
+fn coloured_multi_line_output_is_one_warn_message_without_ansi_fragments() {
+    run(async {
+        let world = World::new("ansi");
+        world.set_up().await;
+        orders(&world.root, "exit=0\nansi-report\n");
+        world.launcher.exec("runtime start").await;
+        world
+            .until("the runtime ends", || world.has("[LARP] ended"))
+            .await;
+
+        // The whole stall report is one event, at the level its colour named.
+        let levels: Vec<_> = world
+            .lines
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, text)| text.contains("stall:"))
+            .map(|(level, _)| *level)
+            .collect();
+        assert_eq!(levels, vec![Level::Warn], "{}", world.all());
+
+        let all = world.all();
+        assert!(all.contains("stall: no frame begun for 20 s"), "{all}");
+        assert!(all.contains("stall: pipelines: no creation running"), "{all}");
+        assert!(!all.contains("[33m") && !all.contains("[0m"), "{all}");
+        assert!(!all.contains("[2m"), "{all}");
+        // The prefix is said once, on the message as a whole.
+        assert_eq!(all.matches("[LARP] 2026-12-13").count(), 1, "{all}");
     });
 }
 

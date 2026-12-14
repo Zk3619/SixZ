@@ -159,6 +159,7 @@ mod tests {
             tags: vec![],
             vars: BTreeMap::new(),
             resources: vec![],
+            rooms: vec![],
             age: 0,
         }
     }

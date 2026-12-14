@@ -43,7 +43,7 @@
 extern "C" {
 #endif
 
-#define SIXM_ABI_VERSION 2
+#define SIXM_ABI_VERSION 3
 
 /* Results. */
 #define SIXM_OK               0
@@ -75,6 +75,10 @@ typedef struct sixm_entity_state {
     float    vx, vy, vz;   /* velocity */
     uint32_t flags;        /* SIXM_FLAG_* (the low 16 bits are sent) */
     uint64_t model;        /* 64-bit model key, 0 when unknown */
+    uint16_t vehicle_owner; /* Driver's network player id; zero when on foot */
+    int8_t   vehicle_seat;  /* Driver -1; passenger seat >= 0 */
+    uint8_t  reserved;
+    uint64_t vehicle_model; /* Vehicle model key; zero when on foot */
 } sixm_entity_state;
 
 typedef struct sixm_player {
@@ -170,6 +174,7 @@ typedef struct sixm_options {
     uint8_t     allow_natives;     /* non-zero: the server's scripts may call natives. A script
                                       writes the signature itself and a wrong one can crash
                                       the game: turn it on only for servers the player trusts */
+    /* reserved[0]: state transport (0 = default UDP, 1 = TCP); rest reserved */
     uint8_t     reserved[3];
     const char* host;              /* NULL: 127.0.0.1 */
     const char* name;              /* player name; NULL: "Player" */
@@ -183,6 +188,13 @@ const char* sixm_version(void); /* static text, e.g. "0.3.0" */
    struct_size smaller than this library's). The options are copied; the
    callbacks and `user` must stay valid until sixm_client_destroy returns. */
 sixm_client* sixm_client_create(const sixm_options* options, const sixm_callbacks* callbacks);
+
+/* Start in a named room. NULL room selects `lobby`; NULL passwords mean no
+   password. The server password and room password are separate credentials.
+   Credential strings are copied before this call returns. */
+sixm_client* sixm_client_create_with_room(const sixm_options* options, const sixm_callbacks* callbacks,
+                                          const char* room, const char* room_password,
+                                          const char* server_password);
 
 /* Disconnect if needed and free the client. Callbacks may run during the
    call and never after it. */

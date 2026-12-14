@@ -483,6 +483,96 @@ fn data_survives_a_server_restart() {
 }
 
 #[test]
+fn bundled_worldstate_uses_a_server_database_and_survives_restart() {
+    run(async {
+        let dir = temp_dir();
+        let resources = dir.join("resources");
+        let worldstate = resources.join("[core]/worldstate");
+        let probe = resources.join("probe");
+        std::fs::create_dir_all(&worldstate).unwrap();
+        std::fs::create_dir_all(&probe).unwrap();
+        std::fs::write(
+            worldstate.join("manifest.lua"),
+            include_str!("../../../resources/[core]/worldstate/manifest.lua"),
+        )
+        .unwrap();
+        std::fs::write(
+            worldstate.join("server.lua"),
+            include_str!("../../../resources/[core]/worldstate/server.lua"),
+        )
+        .unwrap();
+        std::fs::write(
+            worldstate.join("client.lua"),
+            include_str!("../../../resources/[core]/worldstate/client.lua"),
+        )
+        .unwrap();
+        std::fs::write(
+            probe.join("manifest.lua"),
+            "name 'probe'\nserver_script 'server.lua'\n",
+        )
+        .unwrap();
+        let config_path = dir.join("server.cfg");
+        std::fs::write(
+            &config_path,
+            "endpoint_add_tcp \"127.0.0.1:0\"\nsv_tickrate 100\nensure probe\n",
+        )
+        .unwrap();
+
+        let boot = |script: &str| {
+            std::fs::write(probe.join("server.lua"), script).unwrap();
+            let (logger, log) = Logger::capture();
+            let start = App::start(AppOptions {
+                config_path: Some(config_path.clone()),
+                resources_dir: resources.clone(),
+                port: None,
+                logger,
+            });
+            (start, log)
+        };
+
+        let (start, log) = boot(
+            r#"
+            AddEventHandler('worldstate:serverChanged', function(entry)
+              print(('world write %s %s'):format(tostring(entry.value.complete), tostring(entry.revision)))
+            end)
+            CreateThread(function()
+              Wait(100)
+              exports.worldstate:set('mission:prologue', { complete = true }, 0)
+            end)
+            "#,
+        );
+        let app = start.await.unwrap();
+        let first = Harness {
+            app,
+            dir: dir.clone(),
+            log,
+        };
+        first.line("world write true 1").await;
+        first.stop().await;
+        drop(first);
+
+        let (start, log) = boot(
+            r#"
+            CreateThread(function()
+              Wait(100)
+              local rows = DB.await.query(
+                'SELECT value_json, revision FROM sixm_world_state WHERE world_id = ? AND state_key = ?',
+                { 'default', 'mission:prologue' })
+              local value = rows[1] and json.decode(rows[1].value_json)
+              print(('world reload %s %s'):format(tostring(value and value.complete), tostring(rows[1] and rows[1].revision)))
+            end)
+            "#,
+        );
+        let app = start.await.unwrap();
+        let second = Harness { app, dir, log };
+        second.line("world reload true 1").await;
+        assert!(second.dir.join("sixm-world.db").is_file());
+        assert_eq!(second.errors(), Vec::<String>::new());
+        second.shutdown().await;
+    });
+}
+
+#[test]
 fn the_connection_setting_is_never_a_convar() {
     run(async {
         let h = Harness::boot(

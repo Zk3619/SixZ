@@ -1,6 +1,6 @@
-//! The `larp` family as runtimes: LARP (LarpCity) and the GIMZZY build of it.
+//! The `larp` family as runtimes: LARP, GIMZZY and the local zlarp adapter.
 //!
-//! Both are separate, GPL-3.0-or-later programs that run an Xbox Series title
+//! LARP and GIMZZY are separate, GPL-3.0-or-later programs that run an Xbox Series title
 //! on Windows from files the player supplies. SixM contains none of their
 //! code and none of the game. This module only knows how a package is laid
 //! out on disk and how its command line is spelled, both read from the public
@@ -9,10 +9,14 @@
 //!
 //! - the program is `larp.exe`, in the package's `bin` folder or beside it;
 //! - `larp run <title exe> [--console series-x|series-s] --execute` starts the title;
-//! - `LARP_GAME_DIR`, `LARP_CACHE_DIR` and `LARP_DATA_DIR` say where the game,
-//!   the layer's cache and its saved data are;
-//! - LARP loads the mods in its own `mods` folders unless `LARP_NO_MODS=1`;
-//!   the GIMZZY source that was read has no mod loader;
+//! - LARP reads game, cache and data locations from `larp-launch.json`; the
+//!   launcher's startup path does not inherit conflicting `LARP_*` overrides;
+//! - SixM multiplayer settings are read from `sixm.json` beside the install,
+//!   and are reloaded while the game is running;
+//! - zlarp is selected when its SixM hook files (`sixm.json` or
+//!   `larp-launch.json`) are present; this is a local SixM integration and is
+//!   not claimed to be an upstream LARP feature;
+//! - LARP reads `noMods` from the same launch file; GIMZZY has no mod loader;
 //! - a release package says which release it is in `BUILD.txt`, and LARP's
 //!   setup script writes the chosen game folder to `game-dir.txt`.
 //!
@@ -31,6 +35,8 @@ pub enum Flavor {
     LarpCity,
     /// The GIMZZY build.
     Gimzzy,
+    /// The local zlarp build with the SixM hook.
+    Zlarp,
 }
 
 pub struct LarpFamily(pub Flavor);
@@ -39,6 +45,8 @@ pub struct LarpFamily(pub Flavor);
 pub static LARP: LarpFamily = LarpFamily(Flavor::LarpCity);
 /// The GIMZZY build of LARP.
 pub static GIMZZY: LarpFamily = LarpFamily(Flavor::Gimzzy);
+/// The local zlarp build used by SixM's hook integration.
+pub static ZLARP: LarpFamily = LarpFamily(Flavor::Zlarp);
 
 /// The program's file name.
 pub const PROGRAM: &str = if cfg!(windows) { "larp.exe" } else { "larp" };
@@ -48,12 +56,15 @@ pub const TITLE_EXE: &str = "game_scarlett_master.exe";
 pub const PROFILES: &[&str] = &["series-x", "series-s"];
 /// The file a GIMZZY package carries beside its licence.
 pub const GIMZZY_MARK: &str = "COPYRIGHT-GIMZZY.txt";
+/// Files written by the SixM zlarp integration.
+pub const ZLARP_MARKS: &[&str] = &["sixm.json", "larp-launch.json"];
 
 /// The release lines whose command line was read, per flavor: lowest and highest major version.
 fn known_majors(flavor: Flavor) -> (u64, u64) {
     match flavor {
         Flavor::LarpCity => (1, 1),
         Flavor::Gimzzy => (3, 4),
+        Flavor::Zlarp => (1, 1),
     }
 }
 
@@ -177,11 +188,18 @@ impl LarpFamily {
         match self.0 {
             Flavor::LarpCity => "SIXM_LARP_ROOT",
             Flavor::Gimzzy => "SIXM_GIMZZY_ROOT",
+            Flavor::Zlarp => "SIXM_ZLARP_ROOT",
         }
     }
 
     fn is_this_flavor(&self, root: &Path) -> bool {
-        root.join(GIMZZY_MARK).is_file() == (self.0 == Flavor::Gimzzy)
+        let is_gimzzy = root.join(GIMZZY_MARK).is_file();
+        let is_zlarp = ZLARP_MARKS.iter().any(|mark| root.join(mark).is_file());
+        match self.0 {
+            Flavor::LarpCity => !is_gimzzy && !is_zlarp,
+            Flavor::Gimzzy => is_gimzzy,
+            Flavor::Zlarp => is_zlarp,
+        }
     }
 }
 
@@ -190,6 +208,7 @@ impl GameRuntime for LarpFamily {
         match self.0 {
             Flavor::LarpCity => "larp",
             Flavor::Gimzzy => "gimzzy",
+            Flavor::Zlarp => "zlarp",
         }
     }
 
@@ -197,6 +216,7 @@ impl GameRuntime for LarpFamily {
         match self.0 {
             Flavor::LarpCity => "LARP",
             Flavor::Gimzzy => "GIMZZY larp",
+            Flavor::Zlarp => "zlarp (SixM hook)",
         }
     }
 
@@ -247,7 +267,12 @@ impl GameRuntime for LarpFamily {
                     "this folder holds {GIMZZY_MARK}, so it looks like the GIMZZY build. If it is, choose it with: runtime use gimzzy"
                 ),
                 Flavor::Gimzzy => format!(
-                    "this folder has no {GIMZZY_MARK}, so it may not be the GIMZZY build. For LARP itself: runtime use larp"
+                    "this folder is not marked as the GIMZZY build. For LARP itself use: runtime use larp; for a SixM zlarp build use: runtime use zlarp"
+                ),
+                Flavor::Zlarp => format!(
+                    "this folder has no SixM zlarp marker ({}, {}); SixM can create these files when zlarp is launched",
+                    ZLARP_MARKS[0],
+                    ZLARP_MARKS[1]
                 ),
             }));
         }
@@ -314,6 +339,10 @@ impl GameRuntime for LarpFamily {
                     ));
                 }
             }
+            Flavor::Zlarp => report.notes.push(
+                "zlarp uses SixM's sixm.json and larp-launch.json integration files; changes are reloaded by the game hook."
+                    .to_string(),
+            ),
         }
         report.install = Some(Install {
             root,
@@ -342,11 +371,17 @@ impl GameRuntime for LarpFamily {
 
         let cache = install.root.join("cache");
         let data = install.root.join("data");
-        let mut env = vec![
-            ("LARP_GAME_DIR".to_string(), text(game_dir)),
-            ("LARP_CACHE_DIR".to_string(), text(&cache)),
-            ("LARP_DATA_DIR".to_string(), text(&data)),
-        ];
+        // Patched zlarp reads paths and mods from larp-launch.json.
+        // The unrelated GIMZZY adapter retains its legacy path interface.
+        let mut env = if self.0 == Flavor::Gimzzy {
+            vec![
+                ("LARP_GAME_DIR".into(), text(game_dir)),
+                ("LARP_CACHE_DIR".into(), text(&cache)),
+                ("LARP_DATA_DIR".into(), text(&data)),
+            ]
+        } else {
+            Vec::new()
+        };
         // Parts of a full package. Named only when they are there, as LARP's own scripts do.
         for (variable, folder) in [
             ("LARP_DLSS_PATH", "dlss"),
@@ -357,9 +392,6 @@ impl GameRuntime for LarpFamily {
             if path.is_dir() {
                 env.push((variable.to_string(), text(&path)));
             }
-        }
-        if settings.no_mods && self.0 == Flavor::LarpCity {
-            env.push(("LARP_NO_MODS".to_string(), "1".to_string()));
         }
         Ok(LaunchPlan {
             program: install.program.clone(),
@@ -448,14 +480,9 @@ mod tests {
                 .find(|(key, _)| key == name)
                 .map(|(_, value)| value.clone())
         };
-        assert_eq!(
-            value("LARP_GAME_DIR"),
-            Some(root.join("my game").display().to_string())
-        );
-        assert_eq!(
-            value("LARP_CACHE_DIR"),
-            Some(root.join("cache").display().to_string())
-        );
+        assert_eq!(value("LARP_GAME_DIR"), None);
+        assert_eq!(value("LARP_CACHE_DIR"), None);
+        assert_eq!(value("LARP_DATA_DIR"), None);
         assert!(value("LARP_DLSS_PATH").is_some());
         assert_eq!(value("LARP_FSR_PATH"), None);
         assert_eq!(value("LARP_NO_MODS"), None);
@@ -473,9 +500,7 @@ mod tests {
             plan.args,
             ["run", exe.as_str(), "--console", "series-s", "--execute"]
         );
-        assert!(plan
-            .env
-            .contains(&("LARP_NO_MODS".to_string(), "1".to_string())));
+        assert!(plan.env.iter().all(|(key, _)| key != "LARP_NO_MODS"));
         // GIMZZY has no mods switch to set.
         let plan = GIMZZY.plan(&install, &settings).unwrap();
         assert!(plan.env.iter().all(|(key, _)| key != "LARP_NO_MODS"));
@@ -540,7 +565,7 @@ mod tests {
         assert!(GIMZZY
             .inspect(&settings)
             .describe()
-            .contains("may not be the GIMZZY build"));
+            .contains("not marked as the GIMZZY build"));
         std::fs::write(root.join(GIMZZY_MARK), b"").unwrap();
         assert!(LARP
             .inspect(&settings)

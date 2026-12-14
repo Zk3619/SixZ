@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use futures_util::future::join_all;
 use serde::Serialize;
-use sixm_master::{client, split_address, ListedPlayer, ListedServer};
+use sixm_master::{client, split_address, ListedPlayer, ListedRoom, ListedServer};
 
 use crate::settings::{canonical_address, Settings};
 
@@ -25,6 +25,7 @@ pub struct Row {
     pub max_clients: u32,
     pub tags: Vec<String>,
     pub resources: Vec<String>,
+    pub rooms: Vec<ListedRoom>,
     pub vars: BTreeMap<String, String>,
     /// The server answered, or a master listed it just now.
     pub online: bool,
@@ -59,6 +60,7 @@ impl Row {
             max_clients: server.max_clients,
             tags: server.tags,
             resources: server.resources,
+            rooms: server.rooms,
             vars: server.vars,
         }
     }
@@ -79,6 +81,7 @@ impl Row {
             max_clients: 0,
             tags: Vec::new(),
             resources: Vec::new(),
+            rooms: Vec::new(),
             vars: BTreeMap::new(),
             online: false,
             compatible: true,

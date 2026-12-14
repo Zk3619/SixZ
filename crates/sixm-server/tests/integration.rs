@@ -109,6 +109,12 @@ end
             probe.join("server.lua"),
             format!(
                 "AddEventHandler('secret:local', function() TriggerClientEvent('chat:message', -1, 'x', 'leaked') end)\n\
+                 RegisterNetEvent('room:broadcast', function() TriggerClientEvent('chat:message', -1, 'x', 'room-only') end)\n\
+                 RegisterNetEvent('room:target', function(id) TriggerClientEvent('chat:message', id, 'x', 'room-only') end)\n\
+                 RegisterNetEvent('room:create-vehicle', function()\n\
+                 local id = CreateVehicle(42, 0, 0, 0, 0)\n\
+                 TriggerClientEvent('chat:message', source, 'probe', tostring(id))\n\
+                 end)\n\
                  {describe}\n\
                  RegisterCommand('serverstate', function(source, args)\n\
                  TriggerClientEvent('chat:message', source, 'server', describe(args[1]))\n\
@@ -167,6 +173,19 @@ end
         self.try_join(name).await.unwrap()
     }
 
+    async fn join_in_room(&self, name: &str, room: &str) -> (Client, Rc<Lines>) {
+        let lines = Rc::new(Lines::default());
+        let options = ClientOptions {
+            port: self.app.server.port(),
+            name: name.to_string(),
+            room: Some(room.to_string()),
+            ..ClientOptions::default()
+        };
+        let client = Client::connect(options, lines.clone()).await.unwrap();
+        self.clients.borrow_mut().push(client.clone());
+        (client, lines)
+    }
+
     /// Join as a client that runs inside a game.
     async fn join_in_game(
         &self,
@@ -203,7 +222,14 @@ fn bundled_resources_start_without_script_errors() {
         let h = Harness::boot().await;
         assert_eq!(
             h.app.resources.running(),
-            ["chat", "welcome", "hello", "probe"]
+            [
+                "worldstate",
+                "chat",
+                "welcome",
+                "hello",
+                "probe",
+                "vehicle_sync"
+            ]
         );
         let errors: Vec<String> = h
             .server_log
@@ -400,6 +426,48 @@ fn players_cannot_run_restricted_commands_or_unregistered_net_events() {
         // The same event does reach the handler when the server itself triggers it.
         h.app.resources.trigger_event("secret:local", &[], 0, false);
         until("the local event", || bob_lines.contains("leaked")).await;
+        h.shutdown().await;
+    });
+}
+
+#[test]
+fn client_triggered_script_events_cannot_send_to_another_room() {
+    run(async {
+        let h = Harness::boot().await;
+        let (alpha, alpha_lines) = h.join_in_room("Alpha", "alpha").await;
+        let (beta, beta_lines) = h.join_in_room("Beta", "beta").await;
+
+        alpha.emit_net("room:broadcast", vec![]);
+        until("the room broadcast to Alpha", || {
+            alpha_lines.contains("room-only")
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(beta_lines.contains("room-only").is_none());
+
+        alpha.emit_net("room:target", vec![beta.id().into()]);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(beta_lines.contains("room-only").is_none());
+        h.shutdown().await;
+    });
+}
+
+#[test]
+fn vehicles_created_by_a_room_player_belong_to_that_room() {
+    run(async {
+        let h = Harness::boot().await;
+        let (alpha, alpha_lines) = h.join_in_room("Alpha", "alpha").await;
+        let (beta, _) = h.join_in_room("Beta", "beta").await;
+        alpha.set_coords(0.0, 0.0, 0.0);
+        beta.set_coords(0.0, 0.0, 0.0);
+
+        alpha.emit_net("room:create-vehicle", vec![]);
+        until("the room vehicle to appear for Alpha", || {
+            (!alpha.entities().is_empty()).then_some(())
+        })
+        .await;
+        assert!(beta.entities().is_empty());
+        assert!(alpha_lines.contains("<probe> 1").is_some());
         h.shutdown().await;
     });
 }

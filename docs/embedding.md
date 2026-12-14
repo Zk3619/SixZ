@@ -5,8 +5,9 @@ interface. The host owns the game side: reading the local player, drawing the ot
 owns the connection, the other players' states and the client-side Lua.
 
 > [!IMPORTANT]
-> The library is tested end to end from Rust and from C against a real server. **No host exists yet**: SixM's own
-> in-game host has not been started, and SixM does not run as a plugin of other projects' hooks. See
+> The library is tested end to end from Rust and from C against a real server. The in-game host is
+> [`HostSession`](../crates/sixm-client/src/session.rs): the local emulator pumps it from the title's update
+> thread when `SIXM_HOST` is set. It does not run as a plugin of another project's script hook. See
 > [game-integration.md](game-integration.md).
 
 ## What you get

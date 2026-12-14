@@ -6,19 +6,24 @@ AddEventHandler('playerConnecting', function(name, setKickReason)
 end)
 
 AddEventHandler('playerJoined', function(id, name)
-  exports.chat:announce(('%s joined (%d online)'):format(name, GetNumPlayers()))
+  local room = GetPlayerRoom(id)
+  exports.chat:announceInRoom(room, ('%s joined (%d online)'):format(name, GetNumPlayersInRoom(room)))
   TriggerClientEvent('chat:message', id, 'server', GetConvar('welcome_message', 'Welcome to SixM!'))
 end)
 
 AddEventHandler('playerDropped', function(reason)
-  local name = GetPlayerName(source) or ('player ' .. source)
-  exports.chat:announce(('%s left (%s)'):format(name, reason))
+  local id = source
+  local name = GetPlayerName(id) or ('player ' .. id)
+  local room = GetPlayerRoom(id)
+  if room then exports.chat:announceInRoom(room, ('%s left (%s)'):format(name, reason)) end
 end)
 
 -- `players` lists who is online; anyone may run it.
 RegisterCommand('players', function(src)
   local lines = {}
-  for _, id in ipairs(GetPlayers()) do
+  local room = src ~= 0 and GetPlayerRoom(src) or nil
+  local players = room and GetPlayersInRoom(room) or GetPlayers()
+  for _, id in ipairs(players) do
     local pos = GetPlayerCoords(id)
     lines[#lines + 1] = ('#%d %s  %dms  (%.1f, %.1f, %.1f)'):format(
       id, GetPlayerName(id), GetPlayerPing(id), pos.x, pos.y, pos.z)

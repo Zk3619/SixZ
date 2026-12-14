@@ -22,8 +22,9 @@ SixM works the same with no runtime at all, and none is chosen by default.
 |---|---|---|
 | LARP | `larp` | [larpcity/larp](https://github.com/larpcity/larp), "LarpCity": a compatibility layer that runs an Xbox Series title on Windows from files the player supplies. GPL-3.0-or-later |
 | GIMZZY larp | `gimzzy` | A modified build of `larp` by GIMZZY, with the same program name and command line. GPL-3.0-or-later |
+| zlarp (SixM hook) | `zlarp` | The local zlarp build/adapter that reads SixM's `sixm.json` and `larp-launch.json`. This is SixM integration code, not an upstream LARP hook claim. |
 
-Both are forks in one family, so one module covers them
+All three use the same executable and launch shape, so one module covers them
 ([`runtime/larp.rs`](../crates/sixm-launcher-core/src/runtime/larp.rs)).
 
 ## Setup
@@ -65,9 +66,9 @@ marked **cannot start** have to be fixed first; **warnings** do not stop a start
 ## Commands
 
 | Command | What it does |
-|---|---|
+|---|---|---|
 | `runtime` | What is chosen, whether it was found, what is wrong |
-| `runtime use larp\|gimzzy\|none` | Choose a runtime, or none |
+| `runtime use larp\|gimzzy\|zlarp\|none` | Choose a runtime, or none |
 | `runtime path <folder>\|auto` | Where it is installed. `auto`: look in the usual places |
 | `runtime game <folder>\|auto` | Your own copy of the game. `auto`: what the runtime's own setup saved |
 | `runtime profile series-x\|series-s\|auto` | The console model the runtime shows the game. `auto`: the runtime's own choice |
@@ -82,7 +83,7 @@ cannot be typed in the launcher's console.
 
 ### What starting does
 
-For LARP and GIMZZY the launcher runs, in the package's folder:
+For LARP, GIMZZY and zlarp the launcher runs, in the package's folder:
 
 ```
 bin\larp.exe run <game folder>\game_scarlett_master.exe [--console series-x|series-s] --execute
@@ -92,10 +93,14 @@ with these variables added to its environment, and nothing else:
 
 | Variable | Value |
 |---|---|
-| `LARP_GAME_DIR` | The game folder |
-| `LARP_CACHE_DIR`, `LARP_DATA_DIR` | `cache` and `data` in the package's folder, made if missing |
+| `LARP_GAME_DIR` | The game folder; retained for GIMZZY's legacy interface |
+| `LARP_CACHE_DIR`, `LARP_DATA_DIR` | `cache` and `data` in the package's folder, made if missing; retained for GIMZZY's legacy interface |
 | `LARP_DLSS_PATH`, `LARP_FSR_PATH`, `LARP_SHADER_REPLACE` | `bin\dlss`, `bin\fsr`, `bin\shader-replace`, each only if that folder exists |
-| `LARP_NO_MODS=1` | Only for LARP, after `runtime mods off` |
+| `LARP_NO_MODS=1` | Only for LARP, after `runtime mods off`; zlarp reads `noMods` from `larp-launch.json` |
+
+zlarp receives its multiplayer and launch settings through the files SixM writes beside the install. It does not
+need the old `LARP_*` path variables. The launcher recognizes it from `sixm.json` or `larp-launch.json`; when the
+files are absent, selecting `zlarp` explicitly still allows a development package to be checked and launched.
 
 It does not set the input, display or graphics switches that LARP's own `series-x.cmd` scripts set; LARP's
 defaults and its in-game settings menu apply. Use LARP's scripts when you want those presets.
@@ -104,8 +109,17 @@ defaults and its in-game settings menu apply. Use LARP's scripts when you want t
 
 Each start writes `logs\runtime-<name>-<time>.log` beside the launcher's settings file
 (`%APPDATA%\dev.sixm.launcher\logs` on Windows), beginning with the command line and the variables that were
-set. The ten newest are kept per runtime. The console shows at most 40 lines a second; the log file has all of
-them. The runtime's own logs stay where it writes them.
+set. The ten newest are kept per runtime. The console shows at most 40 messages a second; the log file has all
+of them. The runtime's own logs stay where it writes them.
+
+Output is cleaned before it is shown. ANSI colour escapes are removed whole (they would otherwise leave
+`[33m` / `[0m` fragments in the text), and the colour is used to label the message: a red line is shown as an
+error, a yellow one as a warning. Plain level words (`WARN`, `ERROR`, ...) are read too, for runtimes that turn
+colour off. Lines that continue a message — a stall report or an exception backtrace, indented by the runtime —
+are joined and sent to the console as one message, with a single `[runtime]` prefix and one entry in the rate
+limit. A lone line is sent after a short pause so it need not wait for the runtime to exit. Colours in the
+console follow the level: info is neutral, script output is teal, input is pink, warnings are amber and errors
+are coral.
 
 ### Stopping
 
@@ -122,40 +136,40 @@ lifecycle (joining, events, commands, client scripts, leaving) with its output i
 not give you: scripts acting on the game. That needs SixM's own host inside the game, which is not started
 ([game-integration.md](game-integration.md)).
 
-## The two runtimes compared
+## The LARP runtimes compared
 
 Read from the sources on 9 December 2026. "Says" marks a project's own statement that was not checked.
 
-| | LARP (LarpCity) | GIMZZY larp |
+| | LARP (LarpCity) | GIMZZY larp | zlarp (SixM hook) |
 |---|---|---|
-| Where the source is | A public Git repository with full history | No repository of the author's. The source travels as an archive beside the binaries; what was read is a third party's mirror |
-| What was read | `main`, 1.3 line | [A mirror](https://github.com/atox07/GimmzyLARP-3.0-out-preload) named "3.0" whose readme says "V4", three commits |
-| Is it what it claims | Yes: releases, tags and history agree | Not verifiable for 4.0.0. The mirror cannot be tied to a release, and no Git history of the author exists |
-| Licence | GPL-3.0-or-later | GPL-3.0-or-later. A packaged build was reported to carry a `dxgi.dll` of unknown licence |
-| Activity | Many contributors, commits daily, CI, issue templates, review rules | One author's builds, passed on through community servers |
-| Releases | Tagged, with `SHA256SUMS.txt`; channels for NVIDIA, AMD, Intel Arc and Linux | Version folders (1.x to 4.0.0 within four days) |
-| Says which release it is | `BUILD.txt` in the package; a line in its log | Not established |
-| Architecture | Rust workspace: loader, PE reader, high-level emulation of the console's system calls, D3D12 translation, shader translation | The same tree with changes (input, frame generation, display modes, a `preload` command) |
-| Command line | `larp run <exe> [--console ...] --execute`, documented, plus diagnostic commands | The same `run`; fewer diagnostic commands |
-| Documentation | Setup, troubleshooting, every command and environment switch | A short readme |
-| Hardware | Says NVIDIA, AMD, Intel Arc; Linux through Proton | Says it was developed on one NVIDIA card; AMD and Intel untested |
-| Stability | Says which crashes are known and how to report them with logs | Says "experimental", "many changes are not yet tested in game" |
-| Loading native mods | Yes: every `.dll` and `.asi` in its `mods` folders, switched off with `LARP_NO_MODS=1` | No general mod loader in the source that was read |
-| Scripting or networking interface | None | None |
-| Access to game functions for SixM | None | None |
+| Where the source is | A public Git repository with full history | No repository of the author's. The source travels as an archive beside the binaries; what was read is a third party's mirror | The local zlarp source/build and SixM integration files |
+| What was read | `main`, 1.3 line | [A mirror](https://github.com/atox07/GimmzyLARP-3.0-out-preload) named "3.0" whose readme says "V4", three commits | The local SixM adapter and launcher configuration path |
+| Is it what it claims | Yes: releases, tags and history agree | Not verifiable for 4.0.0. The mirror cannot be tied to a release, and no Git history of the author exists | Hook support depends on the local zlarp build exposing the expected integration points |
+| Licence | GPL-3.0-or-later | GPL-3.0-or-later. A packaged build was reported to carry a `dxgi.dll` of unknown licence | SixM integration code is MIT; the zlarp executable remains user-supplied |
+| Activity | Many contributors, commits daily, CI, issue templates, review rules | One author's builds, passed on through community servers | Local project changes and the selected zlarp build |
+| Releases | Tagged, with `SHA256SUMS.txt`; channels for NVIDIA, AMD, Intel Arc and Linux | Version folders (1.x to 4.0.0 within four days) | Local build; no SixM release claim is inferred |
+| Says which release it is | `BUILD.txt` in the package; a line in its log | Not established | SixM reads the local integration markers and launch files |
+| Architecture | Rust workspace: loader, PE reader, high-level emulation of the console's system calls, D3D12 translation, shader translation | The same tree with changes (input, frame generation, display modes, a `preload` command) | The same LARP launch shape plus the local SixM hook configuration |
+| Command line | `larp run <exe> [--console ...] --execute`, documented, plus diagnostic commands | The same `run`; fewer diagnostic commands | The same `run` command; multiplayer settings come from SixM-written files |
+| Documentation | Setup, troubleshooting, every command and environment switch | A short readme | Local launcher/runtime documentation |
+| Hardware | Says NVIDIA, AMD, Intel Arc; Linux through Proton | Says it was developed on one NVIDIA card; AMD and Intel untested | Depends on the selected zlarp build |
+| Stability | Says which crashes are known and how to report them with logs | Says "experimental", "many changes are not yet tested in game" | Must be verified against the selected local build |
+| Loading native mods | Yes: every `.dll` and `.asi` in its `mods` folders, switched off with `LARP_NO_MODS=1` | No general mod loader in the source that was read | Uses the zlarp/SixM configuration path; the launcher does not add a second mod loader |
+| Scripting or networking interface | None | None | SixM server/client integration is available through the local hook path |
+| Access to game functions for SixM | None | None | Provided by the local zlarp hook integration when the build supports it |
 
 Performance was not measured for either, and no figure is repeated here: the published ones come from third
 parties and could not be checked.
 
-Neither project offers anything SixM's scripts could call. LARP's mod loader loads other people's native code
-into the game's process; SixM does not use it, and `runtime mods off` asks LARP not to load any.
+LARP and GIMZZY do not expose an interface SixM scripts can call. LARP's mod loader loads other people's native
+code into the game's process; SixM does not use it, and `runtime mods off` asks LARP not to load any. zlarp is
+different only when the selected local build contains the SixM hook integration.
 
 ### Recommendation
 
-**Use LARP as the development runtime.** It has a public source history, documented commands and switches,
-releases with checksums, the widest stated hardware support, and a way to switch mods off for a clean run.
-GIMZZY is supported because it starts the same way, but its 4.0.0 source could not be verified, so the launcher
-treats it as the less certain choice and says when a folder does not look like what was chosen.
+**Use zlarp when the goal is an in-game SixM session.** Use LARP as the clean baseline for runtime and renderer
+regression checks. GIMZZY is supported because it starts the same way, but its 4.0.0 source could not be verified,
+so the launcher treats it as the less certain choice and says when a folder does not look like what was chosen.
 
 ## What is tested
 
@@ -164,6 +178,7 @@ treats it as the less certain choice and says when a folder does not look like w
 | Finding a package by folder, by `bin` folder and by program | ✅ Tested |
 | Reading the release from `BUILD.txt`, the game folder from `game-dir.txt` | ✅ Tested, against files written by the tests. LARP's real `BUILD.txt` was not seen |
 | Telling LARP and GIMZZY apart (`COPYRIGHT-GIMZZY.txt`) | ✅ Tested the same way |
+| Recognizing a zlarp integration package (`sixm.json` or `larp-launch.json`) | ✅ Tested with a local marker file |
 | Building the command line and environment | ✅ Tested against the spelling in LARP's source |
 | Starting, showing output, log files, stopping, ending codes | ✅ Tested end to end with a stand-in program ([`tests/support/stand_in_runtime.rs`](../crates/sixm-launcher-core/tests/support/stand_in_runtime.rs)) |
 | Development mode | ✅ Tested for what the launcher does. 🧪 Not tried next to a running game |
@@ -189,4 +204,5 @@ the session; today no runtime can do that.
 ## Licences
 
 LARP and GIMZZY larp are licensed under GPL-3.0-or-later by their authors. SixM is MIT-licensed, contains no
-code from either and does not distribute them. It starts them the way a script would.
+code from either and does not distribute them. zlarp integration files and launcher code are SixM project code;
+the zlarp executable remains supplied by the user.

@@ -34,6 +34,53 @@ pub const MAX_VARS: usize = 32;
 pub const MAX_VAR_LENGTH: usize = 128;
 pub const MAX_RESOURCES: usize = 256;
 
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ListedRoom {
+    pub name: String,
+    pub players: u32,
+    pub password_protected: bool,
+    #[serde(default = "default_public_room")]
+    pub public: bool,
+    #[serde(default = "default_room_mode")]
+    pub mode: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub owner: Option<String>,
+    #[serde(default)]
+    pub max_players: u32,
+    #[serde(default)]
+    pub teams: Vec<ListedTeam>,
+    #[serde(default)]
+    pub members: Vec<ListedMember>,
+}
+
+fn default_public_room() -> bool {
+    true
+}
+fn default_room_mode() -> String {
+    "freeroam".into()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ListedTeam {
+    pub id: String,
+    pub name: String,
+    pub players: u32,
+    pub max_players: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ListedMember {
+    pub id: u16,
+    pub name: String,
+    pub owner: bool,
+    pub team: Option<String>,
+}
+
 /// What a game server sends to `POST /announce`.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct Announce {
@@ -81,6 +128,8 @@ pub struct ListedServer {
     pub vars: BTreeMap<String, String>,
     #[serde(default)]
     pub resources: Vec<String>,
+    #[serde(default)]
+    pub rooms: Vec<ListedRoom>,
     /// Seconds since the server last announced itself.
     #[serde(default)]
     pub age: u64,

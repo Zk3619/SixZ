@@ -7,6 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::browser::{self, Details, Listing};
 use crate::console::{self, Command, ListEdit, RuntimeCommand};
 use crate::runtime::{self, process::Running, GameRuntime, Report, RuntimeSettings, Severity};
+use crate::server_host::{Host, ServerSnapshot};
 use crate::session::{Event, Level, Session, SessionState, Sink, Status};
 use crate::settings::{canonical_address, Settings};
 
@@ -57,6 +58,7 @@ pub struct RuntimeSummary {
 struct Inner {
     settings: Mutex<Settings>,
     settings_path: PathBuf,
+    local_server_data_dir: PathBuf,
     sink: Sink,
     /// The session's latest state, for `status` and `players`.
     state: Mutex<SessionState>,
@@ -64,6 +66,7 @@ struct Inner {
     logs: PathBuf,
     /// The runtime this launcher started, while it runs.
     runtime: Arc<Mutex<Option<Running>>>,
+    local_server: Mutex<Option<Host>>,
 }
 
 impl Inner {
@@ -106,19 +109,44 @@ fn now() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
+fn atomic_json(path: &std::path::Path, value: &serde_json::Value) -> Result<(), String> {
+    let text = serde_json::to_vec_pretty(value).map_err(|e| e.to_string())?;
+    let temporary = path.with_extension("json.tmp");
+    std::fs::write(&temporary, text).map_err(|e| e.to_string())?;
+    crate::atomic::replace(&temporary, path).map_err(|e| format!("{}: {e}", path.display()))
+}
+
 impl Launcher {
     /// Load the settings from `settings_path` and start the session thread.
     /// Every log line and state change is passed to `sink`.
     pub fn new(settings_path: PathBuf, sink: Sink) -> Launcher {
+        let base_dir = settings_path
+            .parent()
+            .map_or_else(|| PathBuf::from("."), PathBuf::from);
+        Self::new_with_paths(
+            settings_path,
+            base_dir.join("logs"),
+            base_dir.join("local-server"),
+            sink,
+        )
+    }
+
+    /// Load settings and use explicit directories for persistent launcher data.
+    pub fn new_with_paths(
+        settings_path: PathBuf,
+        logs_dir: PathBuf,
+        local_server_data_dir: PathBuf,
+        sink: Sink,
+    ) -> Launcher {
         let inner = Arc::new(Inner {
             settings: Mutex::new(Settings::load(&settings_path)),
-            logs: settings_path
-                .parent()
-                .map_or_else(|| PathBuf::from("logs"), |folder| folder.join("logs")),
+            logs: logs_dir,
+            local_server_data_dir,
             settings_path,
             sink,
             state: Mutex::new(SessionState::default()),
             runtime: Arc::new(Mutex::new(None)),
+            local_server: Mutex::new(None),
         });
         // Between the session and the window: note each new state, and add a
         // server to the history the moment it is joined.
@@ -150,6 +178,40 @@ impl Launcher {
         self.inner.settings()
     }
 
+    fn game_settings_context(&self) -> Result<(PathBuf, PathBuf, bool), String> {
+        let selected = self.settings().runtime.kind == "zlarp";
+        let (_, report) = self.runtime_report().ok_or("Choose a game runtime first")?;
+        let install = report.install.ok_or("The runtime was not found")?;
+        let game = install.game_dir.ok_or("Choose the game folder first")?;
+        Ok((
+            crate::game_config::locate(&install.root, &game)?,
+            install.root,
+            selected,
+        ))
+    }
+
+    pub fn game_settings(&self, language: &str) -> Result<crate::game_config::Document, String> {
+        let (path, runtime_root, is_zlarp) = self.game_settings_context()?;
+        crate::game_config::read_for_runtime(&path, &runtime_root, language, is_zlarp)
+    }
+
+    pub fn save_game_settings(
+        &self,
+        language: &str,
+        original: &str,
+        text: &str,
+    ) -> Result<crate::game_config::Document, String> {
+        let (path, runtime_root, is_zlarp) = self.game_settings_context()?;
+        crate::game_config::save_for_runtime(
+            &path,
+            &runtime_root,
+            language,
+            is_zlarp,
+            original,
+            text,
+        )
+    }
+
     pub fn state(&self) -> SessionState {
         self.inner
             .state
@@ -164,6 +226,9 @@ impl Launcher {
             s.player_name = player_name.to_string();
             s.masters = masters;
         });
+        if let Err(error) = self.write_game_config() {
+            self.inner.log(Level::Warn, error);
+        }
         self.settings()
     }
 
@@ -179,15 +244,80 @@ impl Launcher {
     }
 
     pub fn connect(&self, address: &str, secure: bool) -> Result<(), String> {
+        self.connect_with_password(address, secure, "")
+    }
+
+    pub fn connect_with_password(
+        &self,
+        address: &str,
+        secure: bool,
+        password: &str,
+    ) -> Result<(), String> {
+        self.connect_to_room(address, secure, password, "lobby", "")
+    }
+
+    pub fn connect_to_room(
+        &self,
+        address: &str,
+        secure: bool,
+        password: &str,
+        room: &str,
+        room_password: &str,
+    ) -> Result<(), String> {
         let address = canonical_address(address)
             .ok_or_else(|| format!("{address} is not a server address"))?;
-        self.session
-            .connect(&address, secure, &self.settings().player_name);
+        self.session.connect_to_room(
+            &address,
+            secure,
+            &self.settings().player_name,
+            password,
+            room,
+            room_password,
+        );
+        Ok(())
+    }
+
+    pub fn connect_to_room_account(
+        &self,
+        address: &str,
+        secure: bool,
+        password: &str,
+        room: &str,
+        room_password: &str,
+        account_name: Option<&str>,
+        account_password: Option<&str>,
+        account_register: bool,
+    ) -> Result<(), String> {
+        let address = canonical_address(address)
+            .ok_or_else(|| format!("{address} is not a server address"))?;
+        self.session.connect_to_room_account(
+            &address,
+            secure,
+            &self.settings().player_name,
+            password,
+            room,
+            room_password,
+            account_name,
+            account_password,
+            account_register,
+        );
         Ok(())
     }
 
     pub fn disconnect(&self) {
         self.session.disconnect();
+    }
+
+    pub fn room_action(&self, action: sixm_client::RoomAction) {
+        self.session.room_action(action);
+    }
+
+    pub fn party_action(&self, action: sixm_client::PartyAction) {
+        self.session.party_action(action);
+    }
+
+    pub fn friend_action(&self, action: sixm_client::FriendAction) {
+        self.session.friend_action(action);
     }
 
     /// The runtime the player chose and what looking for it found. `None` when none is chosen.
@@ -245,9 +375,149 @@ impl Launcher {
     }
 
     /// Replace what the player chose about the runtime (the Runtime page).
-    pub fn save_runtime(&self, settings: RuntimeSettings) -> RuntimeSummary {
+    pub fn save_runtime(&self, mut settings: RuntimeSettings) -> Result<RuntimeSummary, String> {
+        settings.tidy();
+        if !settings.server.is_empty() {
+            settings.server = canonical_address(&settings.server)
+                .ok_or("Invalid server address; use host:port")?;
+        }
+        let key = settings.chat_key.to_ascii_uppercase();
+        if !(key.len() == 1 && key.bytes().all(|c| c.is_ascii_alphanumeric())
+            || key
+                .strip_prefix('F')
+                .and_then(|s| s.parse::<u8>().ok())
+                .is_some_and(|n| (1..=12).contains(&n) && !(8..=10).contains(&n)))
+        {
+            return Err("Choose a letter, digit or F1–F12 (F8, F9 and F10 are reserved).".into());
+        }
+        settings.chat_key = key;
         self.inner.update(|s| s.runtime = settings);
-        self.runtime_summary()
+        self.write_game_config()?;
+        Ok(self.runtime_summary())
+    }
+
+    fn write_game_config(&self) -> Result<(), String> {
+        let settings = self.settings();
+        let Some(chosen) = runtime::find(&settings.runtime.kind) else {
+            return Ok(());
+        };
+        let report = chosen.inspect(&settings.runtime);
+        let Some(install) = report.install else {
+            return Ok(());
+        };
+        let Some(game_dir) = install.game_dir else {
+            return Ok(());
+        };
+        let config = serde_json::json!({
+            "host": settings.runtime.server,
+            "name": settings.player_name,
+            "secure": settings.runtime.secure,
+            "password": settings.runtime.password,
+            "serverPassword": "",
+            "room": settings.runtime.room,
+            "roomPassword": settings.runtime.room_password,
+            "allowNatives": settings.runtime.allow_natives,
+            "runScripts": settings.runtime.run_scripts,
+            "chatKey": settings.runtime.chat_key,
+        });
+        let path = install.root.join("sixm.json");
+        atomic_json(&path, &config)?;
+        atomic_json(
+            &install.root.join("larp-launch.json"),
+            &serde_json::json!({
+                "gameDir": game_dir,
+                "cacheDir": install.root.join("cache"),
+                "dataDir": install.root.join("data"),
+                "noMods": settings.runtime.no_mods,
+            }),
+        )?;
+        Ok(())
+    }
+
+    pub fn local_server(&self) -> ServerSnapshot {
+        self.inner
+            .local_server
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(Host::snapshot)
+            .unwrap_or_default()
+    }
+
+    pub fn save_local_server(
+        &self,
+        mut settings: crate::settings::LocalServerSettings,
+    ) -> Result<Settings, String> {
+        if self.local_server().running {
+            return Err("Stop the local server before changing its profile.".into());
+        }
+        settings.name = sixm_master::clean_text(&settings.name, 48);
+        if settings.name.is_empty() || settings.port == 0 {
+            return Err("Enter a server name and a port from 1 to 65535.".into());
+        }
+        if settings.bind_address.parse::<std::net::IpAddr>().is_err() {
+            return Err("Enter a valid IPv4 or IPv6 bind address.".into());
+        }
+        self.inner.update(|s| s.local_server = settings);
+        Ok(self.settings())
+    }
+
+    /// Release all owned sessions and processes on any window exit path.
+    pub fn shutdown(&self) {
+        self.disconnect();
+        self.stop_runtime();
+        self.stop_local_server();
+    }
+
+    pub fn start_local_server(&self) -> Result<ServerSnapshot, String> {
+        let settings = self.settings().local_server;
+        let mut slot = self
+            .inner
+            .local_server
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(host) = slot.as_ref() {
+            if host.snapshot().running {
+                return Ok(host.snapshot());
+            }
+        }
+        if let Some(mut previous) = slot.take() {
+            previous.stop();
+        }
+        let host = Host::start_with_address_and_password(
+            self.inner.local_server_data_dir.clone(),
+            &settings.bind_address,
+            settings.port,
+            &settings.name,
+            &settings.password,
+            self.inner.sink.clone(),
+        )?;
+        let snapshot = host.snapshot();
+        *slot = Some(host);
+        Ok(snapshot)
+    }
+
+    pub fn stop_local_server(&self) -> ServerSnapshot {
+        let mut slot = self
+            .inner
+            .local_server
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(mut host) = slot.take() {
+            host.stop();
+        }
+        ServerSnapshot::default()
+    }
+
+    pub fn local_server_command(&self, line: &str) -> Result<ServerSnapshot, String> {
+        let slot = self
+            .inner
+            .local_server
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let host = slot.as_ref().ok_or("Local server is not running")?;
+        host.command(line)?;
+        Ok(host.snapshot())
     }
 
     /// Whether a runtime this launcher started is still running.
@@ -268,6 +538,7 @@ impl Launcher {
         if !report.ready() {
             return Err(report.describe());
         }
+        self.write_game_config()?;
         let install = report
             .install
             .as_ref()
@@ -298,6 +569,27 @@ impl Launcher {
         );
         *slot = Some(running);
         Ok(text)
+    }
+
+    /// Start the configured GTA/zlarp runtime with the selected room in its
+    /// SixM config. The in-launcher client connection remains a separate path.
+    pub fn launch_room(
+        &self,
+        address: &str,
+        secure: bool,
+        password: &str,
+        room: &str,
+        room_password: &str,
+    ) -> Result<String, String> {
+        let mut settings = self.settings().runtime;
+        settings.server = canonical_address(address)
+            .ok_or_else(|| format!("{address} is not a server address"))?;
+        settings.secure = secure;
+        settings.room = room.to_string();
+        settings.password = password.to_string();
+        settings.room_password = room_password.to_string();
+        self.save_runtime(settings)?;
+        self.start_runtime()
     }
 
     /// Stop the runtime this launcher started. Returns whether one was running.
@@ -343,8 +635,7 @@ impl Launcher {
             Command::Help => inner.log(Level::Info, console::HELP),
             Command::Clear => return Effect::Clear,
             Command::Quit => {
-                self.session.disconnect();
-                self.stop_runtime();
+                self.shutdown();
                 return Effect::Quit;
             }
             Command::Connect { address, secure } => {

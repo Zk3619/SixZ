@@ -829,7 +829,9 @@ fn register_entities(inner: &Rc<Inner>, lua: &Lua, resource: &str) -> mlua::Resu
     native!("CreateVehicle", |m, _lua, (model, x, y, z, heading), (Value, f32, f32, f32, Option<f32>)| {
         let model = model_key(&model)
             .ok_or_else(|| mlua::Error::runtime("CreateVehicle: the model must be an integer or a \"0x...\" key"))?;
-        Ok(m.server.create_entity(&owner, model, [x, y, z], heading.unwrap_or(0.0)))
+        let source: Value = _lua.globals().raw_get("source")?;
+        let room = m.player(player_id(&source)).map_or_else(|| "lobby".to_string(), |player| player.room);
+        Ok(m.server.create_entity_in_room(&room, &owner, model, [x, y, z], heading.unwrap_or(0.0)))
     });
     native!("DeleteEntity", |m, _lua, id, Value| Ok(
         entity_id(&id).is_some_and(|id| m.server.delete_entity(id))
@@ -944,12 +946,27 @@ fn register_natives(inner: &Rc<Inner>, lua: &Lua) -> mlua::Result<()> {
 
     // players
     native!("GetPlayers", |m, _lua, (), ()| Ok(m.server.player_ids()));
+    native!("GetPlayersInRoom", |m, _lua, room, String| Ok(m
+        .server
+        .player_ids_in_room(&room)));
     native!("GetNumPlayers", |m, _lua, (), ()| Ok(m
         .server
         .player_count()));
+    native!("GetNumPlayersInRoom", |m, _lua, room, String| Ok(m
+        .server
+        .player_ids_in_room(&room)
+        .len()));
     native!("GetPlayerName", |m, _lua, id, Value| Ok(m
         .player(player_id(&id))
         .map(|p| p.name)));
+    native!("GetPlayerUuid", |m, _lua, id, Value| Ok(u16::try_from(
+        player_id(&id)
+    )
+    .ok()
+    .and_then(|id| m.server.player_uuid(id))));
+    native!("GetPlayerRoom", |m, _lua, id, Value| Ok(m
+        .player(player_id(&id))
+        .map(|player| player.room)));
     native!("GetPlayerPing", |m, _lua, id, Value| Ok(m
         .player(player_id(&id))
         .map_or(-1, |p| p.ping)));
@@ -1073,7 +1090,7 @@ fn register_natives(inner: &Rc<Inner>, lua: &Lua) -> mlua::Result<()> {
         .max(0.0)));
 
     // events
-    native!("TriggerClientEvent", |m, _lua, (name, target, args), (Value, Value, Variadic<Value>)| {
+    native!("TriggerClientEvent", |m, lua, (name, target, args), (Value, Value, Variadic<Value>)| {
         let Value::String(name) = name else {
             return Err(mlua::Error::runtime("TriggerClientEvent: event name must be a string"));
         };
@@ -1084,7 +1101,24 @@ fn register_natives(inner: &Rc<Inner>, lua: &Lua) -> mlua::Result<()> {
         }
         .ok_or_else(|| mlua::Error::runtime("TriggerClientEvent: target must be a player id or -1"))?;
         let args = args.iter().map(lua_to_json).collect::<Result<Vec<_>, _>>().map_err(mlua::Error::runtime)?;
-        m.server.emit_net(target, &name.to_string_lossy(), args);
+        let source: Value = lua.globals().raw_get("source")?;
+        let source = player_id(&source);
+        if let Some(player) = m.player(source) {
+            // Client-originated events stay in the source player's room for
+            // both broadcasts and single-player sends.
+            m.server.emit_net_in_room(&player.room, target, &name.to_string_lossy(), args);
+        } else {
+            // Server and console events retain their intentional global scope.
+            m.server.emit_net(target, &name.to_string_lossy(), args);
+        }
+        Ok(())
+    });
+    native!("TriggerClientEventInRoom", |m, _lua, (name, room, target, args), (Value, String, Value, Variadic<Value>)| {
+        let Value::String(name) = name else { return Err(mlua::Error::runtime("TriggerClientEventInRoom: event name must be a string")); };
+        let target = match target { Value::Integer(i) => i32::try_from(i).ok(), Value::Number(n) if n.fract() == 0.0 => Some(n as i32), _ => None }
+            .ok_or_else(|| mlua::Error::runtime("TriggerClientEventInRoom: target must be a player id or -1"))?;
+        let args = args.iter().map(lua_to_json).collect::<Result<Vec<_>, _>>().map_err(mlua::Error::runtime)?;
+        m.server.emit_net_in_room(&room, target, &name.to_string_lossy(), args);
         Ok(())
     });
 

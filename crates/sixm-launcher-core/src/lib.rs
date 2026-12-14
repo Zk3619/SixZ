@@ -13,16 +13,21 @@
 //! It is built on SixM's own crates only: `sixm-client` for the connection
 //! and client-side Lua, `sixm-master` for the list protocol.
 
+pub(crate) mod atomic;
 pub mod browser;
 pub mod console;
+pub mod game_config;
 pub mod launcher;
 pub mod runtime;
+pub mod server_host;
 pub mod session;
 pub mod settings;
 
 pub use launcher::{Effect, Launcher, RuntimeSummary};
+pub use server_host::ServerSnapshot;
 pub use session::{Event, Level, SessionState, Status};
 pub use settings::Settings;
+pub use sixm_client::{FriendAction, FriendEntry, PartyAction, RoomAction};
 
 /// The port a game server listens on unless told otherwise.
 pub const DEFAULT_GAME_PORT: u16 = sixm_client::DEFAULT_PORT;

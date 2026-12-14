@@ -80,6 +80,12 @@ impl App {
         let mut server_options = ServerOptions {
             logger: log.clone(),
             build: VERSION.to_string(),
+            player_profiles_path: options
+                .config_path
+                .as_deref()
+                .and_then(Path::parent)
+                .or_else(|| options.resources_dir.parent())
+                .map(|directory| directory.join("sixm-players.json")),
             ..ServerOptions::default()
         };
         let mut convars = BTreeMap::new();
@@ -114,9 +120,13 @@ impl App {
                 if let Some(v) = s.host {
                     server_options.host = v;
                 }
+                server_options.udp_port = s.udp_port;
                 if let Some(v) = s.name {
                     server_options.name = v;
                 }
+                server_options.password = s.password;
+                server_options.accounts_enabled = s.accounts_enabled.unwrap_or(false);
+                server_options.require_account = s.require_account.unwrap_or(false);
                 if let Some(v) = s.max_players {
                     server_options.max_players = v;
                 }
@@ -177,6 +187,23 @@ impl App {
             log.clone(),
             convars,
         );
+        // World state is part of the server's durable identity. Give it a local
+        // SQLite store by default while still allowing operators to select a DB.
+        let has_worldstate = options
+            .resources_dir
+            .join("[core]")
+            .join("worldstate")
+            .join("manifest.lua")
+            .is_file();
+        let has_vehicle_sync = options
+            .resources_dir
+            .join("[core]")
+            .join("vehicle_sync")
+            .join("manifest.lua")
+            .is_file();
+        if has_worldstate && sql.connection.is_none() {
+            sql.connection = Some("sixm-world.db".to_string());
+        }
         if let Some(connection) = sql.connection.as_deref() {
             // A relative database path is next to the configuration file.
             let base = options
@@ -213,7 +240,14 @@ impl App {
             .start()
             .await
             .map_err(|e| format!("could not listen: {e}"))?;
-        for name in ensure.unwrap_or(found) {
+        let mut start_resources = ensure.unwrap_or(found);
+        if has_worldstate && !start_resources.iter().any(|name| name == "worldstate") {
+            start_resources.insert(0, "worldstate".to_string());
+        }
+        if has_vehicle_sync && !start_resources.iter().any(|name| name == "vehicle_sync") {
+            start_resources.push("vehicle_sync".to_string());
+        }
+        for name in start_resources {
             resources.start(&name);
         }
         log.info(format!(

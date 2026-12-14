@@ -17,6 +17,8 @@ way a player gets onto a SixM server.
 - **Connect directly.** Type an address when you know it.
 - **Console.** `F8` opens it. Type `connect 127.0.0.1:30120` to join, `help` for the rest. Anything the launcher
   does not know is sent to the server you are connected to, so a server's own commands work (`say hello`).
+  Starting the game empties the console first, so the previous run's output cannot be mistaken for this one's.
+  The launch command and the runtime's own output still appear, starting from a clean console.
 - **Settings.** Your player name and the master lists to read.
 - **Runtime.** Find, check and start an optional, separate program that runs the game, for development.
   Experimental; see [runtimes.md](runtimes.md).

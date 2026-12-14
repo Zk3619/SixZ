@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 
 use crate::{
-    clean_text, join_address, Announce, AnnounceReply, ListedPlayer, ListedServer, MAX_NAME_LENGTH,
-    MAX_RESOURCES, MAX_TAGS, MAX_TAG_LENGTH, MAX_VARS, MAX_VAR_LENGTH,
+    clean_text, join_address, Announce, AnnounceReply, ListedPlayer, ListedRoom, ListedServer,
+    MAX_NAME_LENGTH, MAX_RESOURCES, MAX_TAGS, MAX_TAG_LENGTH, MAX_VARS, MAX_VAR_LENGTH,
 };
 
 const TIMEOUT: Duration = Duration::from_secs(5);
@@ -29,6 +29,7 @@ pub struct Probe {
     pub tags: Vec<String>,
     pub vars: BTreeMap<String, String>,
     pub resources: Vec<String>,
+    pub rooms: Vec<ListedRoom>,
     /// Time the first request took, in milliseconds.
     pub rtt_ms: u32,
 }
@@ -46,6 +47,7 @@ impl Probe {
             tags: self.tags,
             vars: self.vars,
             resources: self.resources,
+            rooms: self.rooms,
             age: 0,
         }
     }
@@ -66,6 +68,8 @@ struct InfoJson {
     vars: BTreeMap<String, String>,
     #[serde(default)]
     resources: Vec<String>,
+    #[serde(default)]
+    rooms: Vec<ListedRoom>,
 }
 
 #[derive(Deserialize)]
@@ -216,6 +220,7 @@ pub async fn probe(
             .filter(|r| !r.is_empty())
             .take(MAX_RESOURCES)
             .collect(),
+        rooms: info.rooms.into_iter().take(256).collect(),
         rtt_ms,
     })
 }

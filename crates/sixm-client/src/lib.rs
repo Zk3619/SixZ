@@ -9,29 +9,45 @@
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::rc::{Rc, Weak};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use futures_util::{SinkExt, StreamExt};
-use serde_json::Value as Json;
+pub use serde_json::Value as Json;
 use sixm_lua::mlua::{self, Lua, Value, Variadic};
 use sixm_lua::{lua_to_json, Host, LuaRuntime, Side};
 use sixm_protocol::command::split_command;
+use sixm_protocol::datagram;
 use sixm_protocol::{
     decode_snapshot, encode_entity_state, encode_state, sanitize_name, Baseline, ClientResource,
-    Msg, COMMAND_EVENT,
+    Msg, PlayerProfile, COMMAND_EVENT,
 };
+use tokio::net::{lookup_host, UdpSocket};
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
 
 use crate::smooth::{Timeline, Track};
 
 pub mod game;
+mod session;
 mod smooth;
 
 pub use game::GameBridge;
-pub use sixm_protocol::{flags, EntityState, SharedEntity, DEFAULT_PORT, PROTOCOL_VERSION};
+pub use session::{ClosedBridge, HostSession, SessionStatus};
+pub use sixm_protocol::{
+    flags, EntityState, FriendAction, FriendEntry, PartyAction, PartyInfo, PartyMember, RoomAction,
+    RoomCreate, RoomInfo, RoomMember, RoomTeam, RoomTeamConfig, SharedEntity, VoiceChannel,
+    DEFAULT_PORT, MAX_VOICE_PAYLOAD, PROTOCOL_VERSION,
+};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StateTransport {
+    Tcp,
+    #[default]
+    Udp,
+}
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const PING_INTERVAL: Duration = Duration::from_secs(2);
@@ -51,6 +67,15 @@ pub struct ClientOptions {
     /// default: a script names a native by id and writes its signature itself,
     /// and a wrong one can crash the game.
     pub allow_natives: bool,
+    pub password: Option<String>,
+    /// Logical room to join; absent or empty joins the default lobby.
+    pub room: Option<String>,
+    pub room_password: Option<String>,
+    pub resume_key: Option<String>,
+    pub account_name: Option<String>,
+    pub account_password: Option<String>,
+    pub account_register: bool,
+    pub state_transport: StateTransport,
 }
 
 impl Default for ClientOptions {
@@ -63,6 +88,14 @@ impl Default for ClientOptions {
             secure: false,
             run_scripts: true,
             allow_natives: false,
+            password: None,
+            room: None,
+            room_password: None,
+            resume_key: None,
+            account_name: None,
+            account_password: None,
+            account_register: false,
+            state_transport: StateTransport::Udp,
         }
     }
 }
@@ -77,10 +110,19 @@ pub trait ClientListener {
     fn tick(&self, _client: &Client) {}
     /// The connection ended, for whatever reason.
     fn disconnected(&self, _reason: &str) {}
+    /// A network event delivered by the server.
+    fn net_event(&self, _name: &str, _args: &[Json]) {}
     /// One frame of another player's voice, as that player's client encoded
     /// it. The server sends it only while the speaker is within voice range.
     /// `seq` counts the speaker's frames and wraps; a gap is a lost frame.
     fn voice(&self, _from: u16, _seq: u16, _audio: &[u8]) {}
+    /// A frame routed through one selected voice scope. Defaults to the legacy
+    /// proximity callback so existing embedders keep receiving nearby audio.
+    fn voice_channel(&self, from: u16, seq: u16, _channel: VoiceChannel, audio: &[u8]) {
+        self.voice(from, seq, audio);
+    }
+    /// Updated server-local account or anonymous friend list.
+    fn friends_update(&self, _friends: &[FriendEntry], _error: Option<&str>) {}
     /// The server made this client the owner of shared entity `id`: from now
     /// on it simulates it and reports it with [`Client::set_entity_state`].
     fn entity_owned(&self, _id: u16) {}
@@ -120,6 +162,14 @@ pub struct RemotePlayer {
     pub state: Option<EntityState>,
 }
 
+/// A server archived story checkpoint for the authenticated story owner.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StoryRestore {
+    pub room: String,
+    pub saved_at_ms: u64,
+    pub snapshot: serde_json::Value,
+}
+
 struct Inner {
     options: ClientOptions,
     listener: Rc<dyn ClientListener>,
@@ -127,9 +177,14 @@ struct Inner {
     id: Cell<u16>,
     name: RefCell<String>,
     server_name: RefCell<String>,
+    room: RefCell<String>,
+    rooms: RefCell<Vec<RoomInfo>>,
+    party: RefCell<Option<PartyInfo>>,
+    story_restore: RefCell<Option<StoryRestore>>,
     tick_rate: Cell<u32>,
     /// From the welcome: how far voices carry, `None` when the server relays none.
     voice_range: Cell<Option<f32>>,
+    profile: RefCell<Option<PlayerProfile>>,
     voice_seq: Cell<u16>,
     ping: Cell<i32>,
     /// Bytes of snapshot frames received since the connection opened.
@@ -155,6 +210,10 @@ struct Inner {
     runtimes: RefCell<Vec<(String, Rc<LuaRuntime>)>>,
     convars: RefCell<BTreeMap<String, String>>,
     outgoing: mpsc::UnboundedSender<Message>,
+    udp_sender: RefCell<Option<mpsc::UnboundedSender<Vec<u8>>>>,
+    udp_token: RefCell<Option<String>>,
+    udp_active: Cell<bool>,
+    udp_last_rx: Cell<Option<Instant>>,
     started_at: Instant,
 }
 
@@ -171,6 +230,18 @@ fn now_ms() -> f64 {
         .unwrap_or(0.0)
 }
 
+fn url_host(host: &str) -> String {
+    let unbracketed = host
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(host);
+    if unbracketed.contains(':') {
+        format!("[{unbracketed}]")
+    } else {
+        unbracketed.to_string()
+    }
+}
+
 impl Client {
     /// Connect and finish the handshake. Fails with the server's reason when refused.
     /// No game is attached: scripts that call natives get an error saying so.
@@ -178,6 +249,10 @@ impl Client {
         options: ClientOptions,
         listener: Rc<dyn ClientListener>,
     ) -> Result<Client, String> {
+        if (options.account_name.is_some() || options.account_password.is_some()) && !options.secure
+        {
+            return Err("account authentication requires a secure wss:// connection".into());
+        }
         Client::connect_with_game(options, listener, None).await
     }
 
@@ -195,7 +270,8 @@ impl Client {
             name
         };
         let scheme = if options.secure { "wss" } else { "ws" };
-        let url = format!("{scheme}://{}:{}/ws", options.host, options.port);
+        let url = format!("{scheme}://{}:{}/ws", url_host(&options.host), options.port);
+        let use_udp = options.state_transport == StateTransport::Udp;
 
         let handshake = async {
             let (socket, _) = tokio_tungstenite::connect_async(url.as_str())
@@ -205,8 +281,14 @@ impl Client {
             let hello = Msg::Hello {
                 proto: PROTOCOL_VERSION,
                 name: name.clone(),
+                room: options.room.clone(),
+                room_password: options.room_password.clone(),
                 build: Some(options.build.clone()),
-                token: None,
+                token: options.resume_key.clone(),
+                password: options.password.clone(),
+                account_name: options.account_name.clone(),
+                account_password: options.account_password.clone(),
+                account_register: Some(options.account_register),
             };
             sink.send(Message::text(hello.encode()))
                 .await
@@ -238,8 +320,13 @@ impl Client {
             id: Cell::new(0),
             name: RefCell::new(name),
             server_name: RefCell::new(String::new()),
+            room: RefCell::new(String::new()),
+            rooms: RefCell::new(Vec::new()),
+            party: RefCell::new(None),
+            story_restore: RefCell::new(None),
             tick_rate: Cell::new(20),
             voice_range: Cell::new(None),
+            profile: RefCell::new(None),
             voice_seq: Cell::new(0),
             ping: Cell::new(-1),
             snapshot_bytes: Cell::new(0),
@@ -259,6 +346,10 @@ impl Client {
             runtimes: RefCell::new(Vec::new()),
             convars: RefCell::new(BTreeMap::new()),
             outgoing,
+            udp_sender: RefCell::new(None),
+            udp_token: RefCell::new(None),
+            udp_active: Cell::new(false),
+            udp_last_rx: Cell::new(None),
             started_at: Instant::now(),
         });
         let client = Client { inner };
@@ -274,7 +365,24 @@ impl Client {
             let _ = sink.close().await;
         });
 
+        let (udp_token, udp_port) = match &welcome {
+            Msg::Welcome {
+                udp_token,
+                udp_port,
+                ..
+            } => (udp_token.clone(), *udp_port),
+            _ => (None, None),
+        };
+        *client.inner.udp_token.borrow_mut() = udp_token.clone();
         client.on_welcome(welcome);
+        client.request_rooms();
+        if use_udp {
+            if let Some(token) = udp_token {
+                client
+                    .start_udp(token, udp_port.unwrap_or(client.inner.options.port))
+                    .await;
+            }
+        }
 
         // Reader.
         let reader = client.clone();
@@ -348,6 +456,46 @@ impl Client {
 
     pub fn server_name(&self) -> String {
         self.inner.server_name.borrow().clone()
+    }
+
+    /// The logical room accepted by the server during the handshake.
+    pub fn room(&self) -> String {
+        self.inner.room.borrow().clone()
+    }
+
+    pub fn rooms(&self) -> Vec<RoomInfo> {
+        self.inner.rooms.borrow().clone()
+    }
+
+    pub fn party(&self) -> Option<PartyInfo> {
+        self.inner.party.borrow().clone()
+    }
+
+    /// Take the most recently received story checkpoint, if one was attached to this room.
+    pub fn take_story_restore(&self) -> Option<StoryRestore> {
+        self.inner.story_restore.borrow_mut().take()
+    }
+
+    pub fn request_rooms(&self) {
+        self.send(&Msg::RoomsRequest {});
+    }
+
+    /// Ask the server to apply a lobby operation. The server is authoritative
+    /// and replies with a fresh room directory or an error-bearing update.
+    pub fn room_action(&self, action: RoomAction) {
+        self.send(&Msg::RoomAction { action });
+    }
+
+    pub fn party_action(&self, action: PartyAction) {
+        self.send(&Msg::PartyAction { action });
+    }
+
+    pub fn profile(&self) -> Option<PlayerProfile> {
+        self.inner.profile.borrow().clone()
+    }
+
+    pub fn state_transport(&self) -> StateTransport {
+        self.inner.options.state_transport
     }
 
     pub fn is_connected(&self) -> bool {
@@ -524,6 +672,21 @@ impl Client {
         inner.outgoing.send(Message::binary(frame)).is_ok()
     }
 
+    /// Send encoded audio through the selected server-validated voice channel.
+    /// This is available independently of the legacy proximity voice setting.
+    pub fn send_voice_channel(&self, channel: VoiceChannel, audio: &[u8]) -> bool {
+        let inner = &self.inner;
+        if !inner.connected.get() {
+            return false;
+        }
+        let seq = inner.voice_seq.get().wrapping_add(1);
+        let Some(frame) = sixm_protocol::encode_voice_channel(channel, seq, audio) else {
+            return false;
+        };
+        inner.voice_seq.set(seq);
+        inner.outgoing.send(Message::binary(frame)).is_ok()
+    }
+
     /// Whether a game is attached, i.e. scripts can call natives.
     pub fn has_game(&self) -> bool {
         self.inner.game.is_some()
@@ -548,6 +711,11 @@ impl Client {
             args,
             src: None,
         });
+    }
+
+    /// Apply a server-authorized friend operation.
+    pub fn friend_action(&self, action: FriendAction) {
+        self.send(&Msg::FriendAction { action });
     }
 
     /// Deliver an event to every client-side resource. Returns how many handlers ran.
@@ -595,12 +763,14 @@ impl Client {
     fn on_welcome(&self, welcome: Msg) {
         let Msg::Welcome {
             id,
+            room,
             name,
             server_name,
             tick_rate,
             players,
             resources,
             voice_range,
+            profile,
             ..
         } = welcome
         else {
@@ -612,10 +782,18 @@ impl Client {
             *inner.name.borrow_mut() = name;
         }
         *inner.server_name.borrow_mut() = server_name;
+        *inner.room.borrow_mut() = room;
         inner.tick_rate.set(tick_rate.clamp(1, 120));
         inner
             .voice_range
             .set(voice_range.filter(|range| range.is_finite() && *range > 0.0));
+        if let Some(profile) = profile.as_ref() {
+            let mut state = inner.state.get();
+            state.model = profile.model;
+            inner.state.set(state);
+            inner.dirty.set(true);
+        }
+        *inner.profile.borrow_mut() = profile;
         {
             let mut known = inner.players.borrow_mut();
             for p in players {
@@ -641,6 +819,72 @@ impl Client {
     fn on_message(&self, msg: Msg) {
         let inner = &self.inner;
         match msg {
+            Msg::Rooms { rooms } => *inner.rooms.borrow_mut() = rooms,
+            Msg::RoomUpdate {
+                rooms,
+                room,
+                error,
+                invite,
+            } => {
+                *inner.rooms.borrow_mut() = rooms;
+                if let Some(room) = room {
+                    *inner.room.borrow_mut() = room.name.clone();
+                    let mut players = inner.players.borrow_mut();
+                    let members: BTreeMap<u16, RemotePlayer> = room
+                        .members
+                        .iter()
+                        .filter(|p| p.id != self.id())
+                        .map(|p| {
+                            (
+                                p.id,
+                                RemotePlayer {
+                                    id: p.id,
+                                    name: p.name.clone(),
+                                    state: None,
+                                },
+                            )
+                        })
+                        .collect();
+                    players.retain(|id, _| members.contains_key(id));
+                    for (id, player) in members {
+                        players.entry(id).or_insert(player);
+                    }
+                }
+                if let Some(error) = error {
+                    inner.listener.print(&format!("Room: {error}"));
+                }
+                if let Some(invite) = invite {
+                    inner.listener.print(&format!("Room invite code: {invite}"));
+                }
+            }
+            Msg::PartyUpdate {
+                party,
+                error,
+                invite,
+                ..
+            } => {
+                *inner.party.borrow_mut() = party;
+                if let Some(error) = error {
+                    inner.listener.print(&format!("Party: {error}"));
+                }
+                if let Some(invite) = invite {
+                    inner
+                        .listener
+                        .print(&format!("Party invite code: {invite}"));
+                }
+            }
+            Msg::StoryRestore {
+                room,
+                saved_at_ms,
+                snapshot,
+            } => {
+                *inner.story_restore.borrow_mut() = Some(StoryRestore {
+                    room: room.clone(),
+                    saved_at_ms,
+                    snapshot,
+                });
+                inner.listener.print(&format!("A story checkpoint from room '{room}' is ready for the game integration to restore."));
+            }
             Msg::Join { id, name } if id != self.id() => {
                 inner.players.borrow_mut().insert(
                     id,
@@ -668,7 +912,28 @@ impl Client {
                 self.trigger_event("playerLeft", &args, i64::from(id), false);
             }
             Msg::Event { name, args, .. } => {
+                inner.listener.net_event(&name, &args);
                 self.trigger_event(&name, &args, 0, true);
+            }
+            Msg::PrivateMail {
+                id,
+                from,
+                text,
+                sent_at_ms,
+            } => {
+                let args = [
+                    Json::from(id.clone()),
+                    Json::from(from),
+                    Json::from(text),
+                    Json::from(sent_at_ms),
+                ];
+                inner.listener.net_event("chat:offlineMessage", &args);
+                if let Ok(frame) = serde_json::to_string(&Msg::PrivateMailAck { id }) {
+                    let _ = inner.outgoing.send(Message::Text(frame.into()));
+                }
+            }
+            Msg::FriendsUpdate { friends, error } => {
+                inner.listener.friends_update(&friends, error.as_deref())
             }
             Msg::Pong { ts } => inner.ping.set((now_ms() - ts).max(0.0) as i32),
             Msg::Kick { reason } => {
@@ -722,6 +987,16 @@ impl Client {
     }
 
     fn on_binary(&self, data: &[u8]) {
+        if data.first() == Some(&sixm_protocol::bin::VOICE_CHANNEL_FROM) {
+            if let Some((from, channel, seq, audio)) =
+                sixm_protocol::decode_voice_channel_from(data)
+            {
+                if self.inner.players.borrow().contains_key(&from) {
+                    self.inner.listener.voice_channel(from, seq, channel, audio);
+                }
+            }
+            return;
+        }
         if data.first() == Some(&sixm_protocol::bin::VOICE_FROM) {
             if let Some((from, seq, audio)) = sixm_protocol::decode_voice_from(data) {
                 // Only players this client knows of: a frame can outlive its speaker.
@@ -782,14 +1057,98 @@ impl Client {
         if self.inner.connected.get() {
             self.report_owned();
         }
+        if self.inner.udp_active.get()
+            && self
+                .inner
+                .udp_last_rx
+                .get()
+                .is_some_and(|last| last.elapsed() > Duration::from_secs(3))
+        {
+            self.inner.udp_active.set(false);
+            self.inner.udp_sender.borrow_mut().take();
+            self.inner.dirty.set(true);
+        }
         if self.inner.dirty.replace(false) && self.inner.connected.get() {
             let seq = self.inner.seq.get().wrapping_add(1);
             self.inner.seq.set(seq);
-            let _ = self
-                .inner
-                .outgoing
-                .send(Message::binary(encode_state(seq, &self.inner.state.get())));
+            let frame = encode_state(seq, &self.inner.state.get());
+            if self.inner.udp_active.get() {
+                let token = self.inner.udp_token.borrow().clone();
+                let sender = self.inner.udp_sender.borrow().clone();
+                if let (Some(token), Some(sender)) = (token, sender) {
+                    if let Some(packet) = datagram::encode_state(&token, &frame) {
+                        if sender.send(packet).is_ok() {
+                            return;
+                        }
+                    }
+                }
+                self.inner.udp_active.set(false);
+                self.inner.udp_sender.borrow_mut().take();
+            }
+            let _ = self.inner.outgoing.send(Message::binary(frame));
         }
+    }
+
+    async fn start_udp(&self, token: String, port: u16) {
+        let host = self.inner.options.host.trim_matches(['[', ']']);
+        let Ok(mut addresses) = lookup_host((host, port)).await else {
+            return;
+        };
+        let Some(remote) = addresses.next() else {
+            return;
+        };
+        let bind = if remote.is_ipv4() {
+            "0.0.0.0:0"
+        } else {
+            "[::]:0"
+        };
+        let Ok(socket) = UdpSocket::bind(bind).await else {
+            return;
+        };
+        if socket.connect(remote).await.is_err() {
+            return;
+        }
+        let Some(hello) = datagram::encode_hello(&token) else {
+            return;
+        };
+        if socket.send(&hello).await.is_err() {
+            return;
+        }
+
+        let socket = Arc::new(socket);
+        let (sender, mut receiver) = mpsc::unbounded_channel::<Vec<u8>>();
+        *self.inner.udp_sender.borrow_mut() = Some(sender);
+        let weak = Rc::downgrade(&self.inner);
+        tokio::task::spawn_local(async move {
+            let mut packet = vec![0u8; 64 * 1024];
+            loop {
+                tokio::select! {
+                    received = socket.recv(&mut packet) => {
+                        let Ok(length) = received else { break };
+                        let Some((received_token, snapshot)) = datagram::decode_snapshot(&packet[..length]) else { continue };
+                        if received_token != token { continue }
+                        let Some(inner) = weak.upgrade() else { break };
+                        inner.udp_active.set(true);
+                        inner.udp_last_rx.set(Some(Instant::now()));
+                        Client { inner }.on_binary(snapshot);
+                    }
+                    outgoing = receiver.recv() => {
+                        let Some(outgoing) = outgoing else { break };
+                        if socket.send(&outgoing).await.is_err() { break }
+                    }
+                }
+                if weak.upgrade().is_none_or(|inner| !inner.connected.get()) {
+                    break;
+                }
+            }
+            if let Some(inner) = weak.upgrade() {
+                inner.udp_active.set(false);
+                inner.udp_sender.borrow_mut().take();
+                if inner.connected.get() {
+                    inner.dirty.set(true);
+                }
+            }
+        });
     }
 
     fn teardown(&self, reason: &str) {

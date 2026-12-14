@@ -462,6 +462,34 @@ pub unsafe extern "C" fn sixm_client_create(
     options: *const SixmOptions,
     callbacks: *const SixmCallbacks,
 ) -> *mut SixmClient {
+    // SAFETY: this forwards the caller-provided pointers unchanged, with no
+    // room or password overrides.
+    unsafe {
+        sixm_client_create_with_room(
+            options,
+            callbacks,
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null(),
+        )
+    }
+}
+
+/// Create a client with explicit server and room credentials. Null `room`
+/// selects `lobby`; null passwords mean no password.
+///
+/// # Safety
+/// `options` and `callbacks` follow [`sixm_client_create`]. Each non-null
+/// credential pointer must point to a NUL-terminated UTF-8 string valid for
+/// the duration of this call.
+#[no_mangle]
+pub unsafe extern "C" fn sixm_client_create_with_room(
+    options: *const SixmOptions,
+    callbacks: *const SixmCallbacks,
+    room: *const c_char,
+    room_password: *const c_char,
+    server_password: *const c_char,
+) -> *mut SixmClient {
     guarded(std::ptr::null_mut(), || {
         // SAFETY: guaranteed by the caller.
         let (Some(options), callbacks) =
@@ -508,11 +536,14 @@ pub unsafe extern "C" fn sixm_client_create(
 
         let defaults = ClientOptions::default();
         // SAFETY: the strings are NUL-terminated per the contract.
-        let (host, name, build) = unsafe {
+        let (host, name, build, room, room_password, server_password) = unsafe {
             (
                 text_arg(options.host),
                 text_arg(options.name),
                 text_arg(options.build),
+                text_arg(room),
+                text_arg(room_password),
+                text_arg(server_password),
             )
         };
         let client_options = ClientOptions {
@@ -530,6 +561,10 @@ pub unsafe extern "C" fn sixm_client_create(
             secure: options.secure != 0,
             run_scripts: options.run_scripts != 0,
             allow_natives: options.allow_natives != 0,
+            password: server_password,
+            room,
+            room_password,
+            ..ClientOptions::default()
         };
 
         let Ok(runtime) = tokio::runtime::Builder::new_current_thread()

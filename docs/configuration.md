@@ -42,7 +42,7 @@ If there is no configuration file, the server logs a warning, uses the defaults 
 | `sv_streamdistance` | `sv_streamdistance 500` | `500` | Players further apart than this are not sent to each other. `0` or less means no limit |
 | `sv_entityReach` | `sv_entityReach 4` | `5` | How near, in metres, a player must be to a vehicle to take a seat in it |
 | `sv_maxEntitySpeed` | `sv_maxEntitySpeed 100` | `150` | Fastest a vehicle's owner may report it moving, in metres per second; a faster report is refused and counts as a strike ([vehicles.md](vehicles.md)) |
-| `sv_voicedistance` | `sv_voicedistance 15` | `15` | How far a player's voice carries, in metres. `0` or less turns voice off |
+| `sv_voicedistance` | `sv_voicedistance 15` | `15` | How far nearby voice carries, in metres. `0` or less disables nearby voice; party, team, and room voice use their own membership scope |
 | `sv_proxies` | `sv_proxies "127.0.0.1, 10.0.0.5"` | none | Reverse proxies whose `X-Forwarded-For` is believed. The header from any other peer is ignored |
 | `sv_master` | `sv_master "http://list.example.com:30110"` | none | Live master lists the server announces itself to, once a minute. Several are separated by spaces or commas. Without it the server announces nowhere. See [server-list.md](server-list.md) |
 | `sv_listing_address` | `sv_listing_address "play.example.com:443"` | the announcing IP and the server's port | The `host:port` a master should list instead of the bare IP address. It must resolve to this server |
@@ -59,8 +59,9 @@ Less common:
   operating system pick a free port.
 - The `sv_*` settings can also be written with `set`, as in `set sv_maxclients 64`.
 - `setr <key> <value>` is accepted and behaves like `set`. Convars are not sent to clients yet.
-- `endpoint_add_udp` is accepted and ignored, so a configuration that has the line still loads. SixM listens on TCP
-  only.
+- `endpoint_add_udp "host:port"` enables the optional UDP state channel. Control messages, chat, HTTP and WebSocket
+  still use TCP; high-frequency player state uses UDP after association, and falls back to TCP when UDP is unavailable.
+  IPv6 literals must use brackets, for example `endpoint_add_udp "[::]:30120"`.
 
 Settings are read once, at startup. Changing a `sv_*` convar from a script with `SetConvar` does not change the
 running server.
@@ -86,9 +87,12 @@ log level when `--log-level` is not given.
 ## Network
 
 - The default port is **30120**.
-- The port is **TCP only**. HTTP and WebSocket traffic share it, so one firewall rule covers both the game
-  connection and the HTTP endpoints.
-- There is no UDP transport yet. It is a roadmap item.
+- TCP carries HTTP, WebSocket handshake, control events and the reliable state fallback. Add `endpoint_add_udp` to
+  enable UDP state snapshots; TCP and UDP may use the same numeric port because they are separate transports.
+- `endpoint_add_tcp "[::]:30120"` and `endpoint_add_udp "[::]:30120"` bind IPv6. Use an explicit interface address
+  when you need to limit exposure. IPv4 and IPv6 are selected by the configured bind address.
+- This is client/server UDP, not direct peer-to-peer. NAT traversal needs a signaling service, candidate discovery,
+  hole punching and a relay fallback; those pieces are not implemented yet.
 
 `0.0.0.0` listens on all IPv4 interfaces. Use `127.0.0.1` to accept local connections only.
 
@@ -143,6 +147,13 @@ connection string for another database, such as `mysql://...`, is refused.
 The server executable includes SQLite; there is nothing to install. A server built from source with
 `--no-default-features` has no database support.
 
+When `resources/[core]/worldstate` is present and no `sql_connection` is configured, the bundled shared-world
+resource automatically uses `sixm-world.db` next to `server.cfg`. Set `sql_connection` to choose another SQLite
+file. `:memory:` disables durable progress by keeping that database in memory. Set `worldstate_id` to a different
+value with `set worldstate_id <id>` when one SQLite file should hold isolated worlds.
+Server resource writes complete asynchronously; listen for `worldstate:serverChanged` or
+`worldstate:serverWriteFailed` to observe their final result.
+
 ## Resources
 
 Each `ensure` line starts one resource, in the order written. Order matters when resources depend on each other:
@@ -168,3 +179,6 @@ The server answers HTTP `GET` and `HEAD` on the same port:
 
 These endpoints are unauthenticated, and the JSON ones allow cross-origin requests. Anything they return is public
 to whoever can reach the port. They never include player addresses.
+# Account settings
+
+`sv_accounts true` enables registration and login for accounts stored only by this server in `sixm-accounts.json`. Account friends are kept in `sixm-friends.json`; account credentials and friend records are not synchronized to other servers. `sv_requireAccount true` also enables accounts and refuses anonymous connections. Both settings default to false. Account passwords are stored as Argon2 hashes. Official clients require `wss://` for account credentials; place a TLS reverse proxy in front of the server and advertise the secure endpoint with `sv_listing_secure true`.

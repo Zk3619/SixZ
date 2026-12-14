@@ -24,9 +24,9 @@
   --magenta: #e0218a;
   --magenta-wash: #1f0915;
   --magenta-ink: #ff7fc2;
-  /* Faults and stops use the same colour; cautions are plain bright text. */
+  /* Faults and stops use the coral; cautions are amber. Both mark log levels. */
   --coral: #ff7fc2;
-  --orange: #f0f0f0;
+  --orange: #e8b84b;
 
   --ui: "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, "Helvetica Neue", sans-serif;
   --mono: "Cascadia Mono", "Cascadia Code", Consolas, "SF Mono", Menlo, monospace;
@@ -386,6 +386,19 @@ dl { margin: 0; }
   background: var(--water); border: 1px solid var(--land-rule); border-radius: 2px;
   color: var(--ink); font: 13px/1 var(--mono);
 }
+.password-field {
+  display: flex; align-items: center; width: 100%; min-width: 0; height: 34px;
+  background: var(--water); border: 1px solid var(--land-rule); border-radius: 2px;
+}
+.password-field:focus-within { border-color: var(--magenta-ink); }
+.password-field input {
+  flex: 1; min-width: 0; width: 100%; height: 100%; padding: 0 9px;
+  background: transparent; border: 0; color: var(--ink); font: 13px/1 var(--mono);
+}
+.password-field input:focus-visible { outline: none; }
+.password-field input::placeholder { color: var(--ink-faint); }
+.password-toggle.icon-btn { width: 30px; height: 30px; margin-right: 1px; flex: none; }
+.password-toggle svg { width: 16px; height: 16px; }
 .field input#player-name { font-family: var(--ui); }
 .direct input[type="text"] { width: 100%; }
 .direct input[type="text"]:focus-visible, .field input[type="text"]:focus-visible { border-color: var(--magenta-ink); outline-offset: 0; }
@@ -408,6 +421,10 @@ dl { margin: 0; }
 .field-text .hint { font-size: 12px; }
 .field-control { display: grid; gap: 8px; min-width: 0; }
 .field-control input[type="text"] { width: 100%; }
+.directory-picker { display: flex; align-items: center; min-width: 0; gap: 6px; }
+.directory-picker input { flex: 1; min-width: 0; }
+.directory-browse { width: 34px; height: 34px; flex: none; border-color: var(--land-rule); color: var(--ink-soft); }
+.directory-browse svg { width: 17px; height: 17px; }
 .field-control .check { min-height: 34px; white-space: normal; }
 select {
   height: 34px; width: 100%; padding: 0 9px;
@@ -468,12 +485,13 @@ select:disabled { color: var(--ink-faint); cursor: not-allowed; }
 .log { overflow: auto; padding: 8px 0; font: 13px/1.5 var(--mono); cursor: text; }
 .line { display: grid; grid-template-columns: 80px minmax(0, 1fr); padding: 0 14px; white-space: pre-wrap; overflow-wrap: anywhere; }
 .line time { color: var(--ink-faint); }
+/* Log levels get their own hue so a runtime's WARN and ERROR stand out in the stream. */
 .line.info { color: #cfcfcf; }
-.line.script { color: var(--ink-soft); }
-.line.input { color: var(--ink-faint); }
+.line.warn { color: var(--orange); font-weight: 600; }
+.line.error { color: var(--coral); font-weight: 600; }
+.line.script { color: #9fd8d0; }
+.line.input { color: var(--magenta-ink); }
 .line.input span::before { content: "> "; }
-.line.warn { color: var(--ink); font-weight: 600; }
-.line.error { color: var(--coral); }
 .log-empty { padding: 4px 14px; color: var(--ink-faint); font: 13px/1.5 var(--ui); }
 
 .prompt { display: flex; align-items: center; gap: 8px; height: 38px; padding: 0 14px; border-top: 1px solid var(--water-rule); background: var(--water-raised); }
@@ -521,3 +539,55 @@ select:disabled { color: var(--ink-faint); cursor: not-allowed; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; }
 }
+
+/* Game and local-server pages share the Settings page's controls and spacing. */
+.field input[type="number"] {
+  width: 100%; padding: 8px 9px; color: var(--ink); background: var(--water);
+  border: 1px solid var(--land-rule); border-radius: 2px; font: 13px/1.5 var(--mono);
+}
+.field input[type="number"]:focus-visible { outline-color: var(--magenta-ink); }
+.config-path { font: 12px/1.5 var(--mono); overflow-wrap: anywhere; }
+.game-settings-navigation {
+  display: grid; grid-template-columns: 32px minmax(0, 1fr) 32px auto; align-items: center; gap: 8px;
+  min-width: 0; border-bottom: 1px solid var(--water-rule);
+}
+.game-settings-tabs { display: flex; gap: 2px; overflow-x: auto; min-width: 0; scrollbar-width: thin; }
+.game-settings-page-button { width: 30px; height: 30px; }
+.game-settings-page-button:disabled { opacity: .35; cursor: default; }
+.game-settings-position { min-width: 48px; color: var(--ink-faint); font: 11px/1 var(--mono); text-align: right; }
+.game-settings-tab {
+  flex: none; display: inline-flex; align-items: center; gap: 9px; min-height: 36px;
+  padding: 0 12px; color: var(--ink-faint); background: transparent;
+  border: 0; border-bottom: 2px solid transparent; font: 12px/1 var(--ui); cursor: pointer;
+}
+.game-settings-tab:hover { color: var(--ink); background: var(--water-raised); }
+.game-settings-tab[aria-selected="true"] { color: var(--magenta-ink); border-bottom-color: var(--magenta); }
+.game-settings-tab:focus-visible { outline: 1px solid var(--magenta-ink); outline-offset: -2px; }
+.game-settings { display: grid; gap: 18px; }
+.game-settings-group { gap: 8px; }
+.game-settings-page-heading { display: grid; gap: 3px; }
+.game-settings-group h3 { color: var(--ink-soft); font-size: 13px; font-weight: 600; }
+.game-settings-category { display: grid; gap: 6px; }
+.game-settings-category h4 { color: var(--ink-faint); font-size: 11px; font-weight: 600; }
+.game-settings-group[role="tabpanel"] { min-width: 0; }
+.game-settings-panel { background: var(--land); }
+.game-setting { padding: 13px 16px; }
+.game-setting .field-text label { font-size: 13px; }
+.game-setting .field-text .hint { max-width: 56ch; overflow-wrap: anywhere; }
+.game-setting-switch { min-height: 34px; }
+.host-metrics { grid-template-columns: repeat(5, minmax(0, 1fr)); }
+.host-metrics dd { font-size: 14px; overflow-wrap: anywhere; }
+.host-terminal { border: 1px solid var(--water-rule); background: #050505; }
+.host-terminal .log { height: 270px; }
+.prompt input { min-width: 0; }
+.host-address-list { display: grid; gap: 5px; margin-top: 12px; font-size: 12px; }
+.host-address-list strong { color: var(--ink-soft); font-size: 11px; font-weight: 600; letter-spacing: .04em; text-transform: uppercase; }
+.host-address-list code, .host-address-list a { color: var(--magenta-ink); font: 12px/1.5 var(--mono); overflow-wrap: anywhere; }
+.host-address-list code + code, .host-address-list a + a { margin-left: 8px; }
+.host-address-list .quiet { color: var(--ink-faint); }
+@media (max-width: 680px) {
+  .game-settings-navigation { grid-template-columns: 30px minmax(0, 1fr) 30px; gap: 4px; }
+  .game-settings-position { display: none; }
+  .game-settings-tab { padding-inline: 9px; }
+}
+@media (max-width: 1060px) { .host-metrics { grid-template-columns: repeat(3, minmax(0, 1fr)); } }

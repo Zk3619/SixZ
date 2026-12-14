@@ -141,7 +141,7 @@ fn from_lua(value: &Value, ty: Type) -> Result<NativeValue, String> {
             return Err(format!(
                 "a {} cannot be passed to a native",
                 other.type_name()
-            ))
+            ));
         }
     })
 }

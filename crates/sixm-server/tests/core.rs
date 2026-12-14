@@ -10,14 +10,14 @@ use std::time::Duration;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use sixm_protocol::{
-    decode_snapshot, encode_entity_state, encode_state, Baseline, ClientResource, ClientScript,
-    EntityState, SharedEntity, MAX_EVENT_NAME_LENGTH, PROTOCOL_VERSION,
+    datagram, decode_snapshot, encode_entity_state, encode_state, Baseline, ClientResource,
+    ClientScript, EntityState, SharedEntity, MAX_EVENT_NAME_LENGTH, PROTOCOL_VERSION,
 };
 use sixm_server::{
     ConnectDecision, ConnectInfo, Logger, PlayerInfo, Server, ServerHandler, ServerOptions,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
+use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::{sleep, timeout, Instant};
 use tokio_tungstenite::tungstenite::{self, Message};
@@ -252,6 +252,14 @@ impl Client {
         Client::join_with(port, name, &[]).await
     }
 
+    async fn join_in_room(port: u16, name: &str, room: &str, room_password: &str) -> Client {
+        let mut client = Client::connect(port).await;
+        client.send(json!({"t":"hello","proto":PROTOCOL_VERSION,"name":name,"room":room,"roomPassword":room_password}));
+        client.welcome = client.next("welcome").await;
+        client.id = client.welcome["id"].as_u64().unwrap() as u16;
+        client
+    }
+
     async fn join_with(port: u16, name: &str, headers: &[(&str, &str)]) -> Client {
         let mut client = Client::connect_with(port, "/", headers).await;
         client.hello(name);
@@ -305,6 +313,17 @@ impl Client {
         .await
     }
 
+    async fn next_named_event(&self, name: &str) -> Value {
+        until(&format!("{name} event"), || {
+            let mut msgs = self.received.msgs.borrow_mut();
+            let at = msgs
+                .iter()
+                .position(|m| m["t"] == "event" && m["name"] == name)?;
+            Some(msgs.remove(at))
+        })
+        .await
+    }
+
     fn has(&self, kind: &str) -> bool {
         self.received.msgs.borrow().iter().any(|m| m["t"] == kind)
     }
@@ -329,7 +348,12 @@ impl Client {
             .bins
             .borrow()
             .iter()
-            .filter(|b| b.first() != Some(&sixm_protocol::bin::VOICE_FROM))
+            .filter(|b| {
+                !matches!(
+                    b.first(),
+                    Some(&sixm_protocol::bin::VOICE_FROM | &sixm_protocol::bin::VOICE_CHANNEL_FROM)
+                )
+            })
             .map(|b| {
                 let snapshot = decode_snapshot(b, &baseline).expect("every snapshot decodes");
                 baseline = snapshot.baseline();
@@ -348,6 +372,24 @@ impl Client {
             .map(|b| sixm_protocol::decode_voice_from(b).expect("every voice frame decodes"))
             .map(|(speaker, seq, audio)| (speaker, seq, audio.to_vec()))
             .collect()
+    }
+
+    fn channel_voices(&self) -> Vec<(u16, sixm_protocol::VoiceChannel, u16, Vec<u8>)> {
+        self.received
+            .bins
+            .borrow()
+            .iter()
+            .filter(|b| b.first() == Some(&sixm_protocol::bin::VOICE_CHANNEL_FROM))
+            .map(|b| {
+                sixm_protocol::decode_voice_channel_from(b)
+                    .expect("every channel voice frame decodes")
+            })
+            .map(|(speaker, channel, seq, audio)| (speaker, channel, seq, audio.to_vec()))
+            .collect()
+    }
+
+    fn channel_voice(&self, channel: sixm_protocol::VoiceChannel, seq: u16, audio: &[u8]) {
+        self.send_binary(sixm_protocol::encode_voice_channel(channel, seq, audio).unwrap());
     }
 
     fn voice(&self, seq: u16, audio: &[u8]) {
@@ -507,10 +549,20 @@ fn handshake_welcome_carries_id_server_info_existing_players_and_resources() {
             .unwrap()
             .as_millis() as u64;
         let a = Client::join(port, "  Alice\u{7}  ").await;
+        let profile = a.welcome["profile"].clone();
+        assert_eq!(profile["playerUuid"].as_str().unwrap().len(), 32);
+        assert_eq!(profile["resumeKey"].as_str().unwrap().len(), 64);
+        assert!(profile["model"].as_u64().is_some());
+        let mut welcome_without_profile = a.welcome.clone();
+        welcome_without_profile
+            .as_object_mut()
+            .unwrap()
+            .remove("profile");
         assert_eq!(
-            a.welcome,
+            welcome_without_profile,
             json!({
                 "t": "welcome", "id": 1, "name": "Alice", "serverName": "Test Box", "tickRate": 30, "maxPlayers": 8, "voiceRange": 15.0,
+                "room": "lobby",
                 "players": [],
                 "resources": [{ "name": "hud", "scripts": [{ "file": "client.lua", "code": "print('hi')" }] }],
             })
@@ -760,6 +812,102 @@ fn join_and_leave_are_broadcast_to_the_other_players() {
 }
 
 #[test]
+fn rooms_isolate_players_validate_passwords_and_publish_a_safe_directory() {
+    run(async {
+        let (server, port) = start(options()).await;
+        let mut alpha = Client::connect(port).await;
+        alpha.send(json!({"t":"hello","proto":PROTOCOL_VERSION,"name":"Alpha","room":"alpha","roomPassword":"secret"}));
+        alpha.welcome = alpha.next("welcome").await;
+        assert_eq!(alpha.welcome["room"], "alpha");
+        let mut beta = Client::connect(port).await;
+        beta.send(json!({"t":"hello","proto":PROTOCOL_VERSION,"name":"Beta","room":"beta"}));
+        beta.welcome = beta.next("welcome").await;
+        assert_eq!(beta.welcome["players"], json!([]));
+        assert!(
+            !alpha.has("join"),
+            "a different room must not announce joins"
+        );
+        assert!(
+            !beta.has("join"),
+            "a different room must not announce joins"
+        );
+        assert!(!server.emit_net_in_room("alpha", i32::from(beta.id), "room:private", vec![]));
+        assert!(server.emit_net_in_room("alpha", -1, "room:private", vec![]));
+        assert_eq!(alpha.next("event").await["name"], "room:private");
+        assert!(
+            !beta.has("event"),
+            "room events must not cross the boundary"
+        );
+
+        let wrong = Client::connect(port).await;
+        wrong.send(json!({"t":"hello","proto":PROTOCOL_VERSION,"name":"Intruder","room":"alpha","roomPassword":"wrong"}));
+        assert_eq!(
+            wrong.next("reject").await["reason"],
+            "invalid room password"
+        );
+        wrong.until_closed().await;
+
+        alpha.send(json!({"t":"roomsRequest"}));
+        let rooms = alpha.next("rooms").await["rooms"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert_eq!(
+            rooms.iter().find(|room| room["name"] == "alpha").unwrap()["passwordProtected"],
+            true
+        );
+        assert_eq!(
+            rooms.iter().find(|room| room["name"] == "beta").unwrap()["players"],
+            1
+        );
+        assert!(
+            rooms.iter().all(|room| room.get("password").is_none()),
+            "room credentials must never be listed"
+        );
+    });
+}
+
+#[test]
+fn shared_entities_are_owned_and_streamed_only_inside_their_room() {
+    run(async {
+        let (server, port) = start(options()).await;
+        let alpha = Client::join_in_room(port, "A", "alpha", "").await;
+        let beta = Client::join_in_room(port, "B", "beta", "").await;
+        let entity_a = server
+            .create_entity("test", 1, [0.0, 0.0, 0.0], 0.0)
+            .unwrap();
+        let entity_b = server
+            .create_entity("test", 2, [0.0, 0.0, 0.0], 0.0)
+            .unwrap();
+        assert!(server.set_entity_owner(entity_a, alpha.id));
+        assert!(server.set_entity_owner(entity_b, beta.id));
+        let alpha_snapshot = until("alpha's room entity snapshot", || {
+            alpha
+                .decoded()
+                .into_iter()
+                .find(|snapshot| snapshot.entities.len() == 1)
+        })
+        .await;
+        let beta_snapshot = until("beta's room entity snapshot", || {
+            beta.decoded()
+                .into_iter()
+                .find(|snapshot| snapshot.entities.len() == 1)
+        })
+        .await;
+        let alpha_entities = alpha_snapshot.entities;
+        let beta_entities = beta_snapshot.entities;
+        assert_eq!(
+            alpha_entities.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            [entity_a]
+        );
+        assert_eq!(
+            beta_entities.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            [entity_b]
+        );
+    });
+}
+
+#[test]
 fn net_event_is_delivered_for_client_events_and_args_default_to_empty() {
     run(async {
         let (server, port) = start(options()).await;
@@ -814,6 +962,95 @@ fn emit_net_delivers_to_one_player_or_to_everyone() {
             json!({ "t": "event", "name": "all", "args": ["x"], "src": 0 })
         );
         assert!(!b.has("event"));
+    });
+}
+
+#[test]
+fn chat_channels_respect_rooms_private_targets_and_authoritative_proximity() {
+    run(async {
+        let (_server, port) = start(options()).await;
+        let alice = Client::join(port, "Alice").await;
+        let bob = Client::join(port, "Bob").await;
+        let outsider = Client::join_in_room(port, "Outsider", "private-room", "").await;
+
+        alice.event("chat:send", json!(["all", null, "lobby only"]));
+        assert_eq!(
+            alice.next_named_event("chat:channelMessage").await["args"],
+            json!(["lobby", "Alice", "lobby only"])
+        );
+        assert_eq!(
+            bob.next_named_event("chat:channelMessage").await["args"],
+            json!(["lobby", "Alice", "lobby only"])
+        );
+        sleep(ms(30)).await;
+        assert!(!outsider
+            .received
+            .msgs
+            .borrow()
+            .iter()
+            .any(|msg| msg["name"] == "chat:channelMessage"));
+
+        alice.event("chat:send", json!(["private", outsider.id, "direct"]));
+        assert_eq!(
+            alice.next_named_event("chat:channelMessage").await["args"],
+            json!(["private", "Alice", "direct"])
+        );
+        assert_eq!(
+            outsider.next_named_event("chat:channelMessage").await["args"],
+            json!(["private", "Alice", "direct"])
+        );
+        sleep(ms(30)).await;
+        assert!(!bob
+            .received
+            .msgs
+            .borrow()
+            .iter()
+            .any(|msg| msg["name"] == "chat:channelMessage" && msg["args"][2] == "direct"));
+
+        alice.state(
+            1,
+            EntityState {
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
+                ..EntityState::default()
+            },
+        );
+        bob.state(
+            1,
+            EntityState {
+                x: 50.0,
+                y: 0.0,
+                z: 0.0,
+                ..EntityState::default()
+            },
+        );
+        outsider.state(
+            1,
+            EntityState {
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
+                ..EntityState::default()
+            },
+        );
+        sleep(ms(30)).await;
+        alice.event("chat:send", json!(["nearby", null, "close by"]));
+        assert_eq!(
+            alice.next_named_event("chat:channelMessage").await["args"],
+            json!(["nearby", "Alice", "close by"])
+        );
+        assert_eq!(
+            bob.next_named_event("chat:channelMessage").await["args"],
+            json!(["nearby", "Alice", "close by"])
+        );
+        sleep(ms(30)).await;
+        assert!(!outsider
+            .received
+            .msgs
+            .borrow()
+            .iter()
+            .any(|msg| msg["name"] == "chat:channelMessage" && msg["args"][2] == "close by"));
     });
 }
 
@@ -1745,6 +1982,115 @@ fn start_fails_when_the_port_is_taken_and_stop_before_start_is_fine() {
     });
 }
 
+#[test]
+fn udp_state_channel_associates_sessions_and_streams_player_snapshots() {
+    run(async {
+        let (server, port) = start(ServerOptions {
+            udp_port: Some(0),
+            ..options()
+        })
+        .await;
+        let udp_port = server.udp_port().expect("UDP channel should bind");
+        let a = Client::join(port, "Alice").await;
+        let b = Client::join(port, "Bob").await;
+        let token_a = a.welcome["udpToken"].as_str().unwrap();
+        let token_b = b.welcome["udpToken"].as_str().unwrap();
+        assert_eq!(a.welcome["udpPort"], udp_port);
+
+        let socket_a = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        socket_a.connect(("127.0.0.1", udp_port)).await.unwrap();
+        let socket_b = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        socket_b.connect(("127.0.0.1", udp_port)).await.unwrap();
+        socket_a
+            .send(&datagram::encode_hello(token_a).unwrap())
+            .await
+            .unwrap();
+        socket_b
+            .send(&datagram::encode_hello(token_b).unwrap())
+            .await
+            .unwrap();
+
+        let mut packet_a = vec![0; 64 * 1024];
+        let len_a = timeout(ms(1000), socket_a.recv(&mut packet_a))
+            .await
+            .unwrap()
+            .unwrap();
+        let (ack_token_a, ack_a) = datagram::decode_snapshot(&packet_a[..len_a]).unwrap();
+        assert_eq!(ack_token_a, token_a);
+        assert!(decode_snapshot(ack_a, &Baseline::default()).is_some());
+        let mut packet_b = vec![0; 64 * 1024];
+        let len_b = timeout(ms(1000), socket_b.recv(&mut packet_b))
+            .await
+            .unwrap()
+            .unwrap();
+        let (ack_token_b, ack_b) = datagram::decode_snapshot(&packet_b[..len_b]).unwrap();
+        assert_eq!(ack_token_b, token_b);
+        assert!(decode_snapshot(ack_b, &Baseline::default()).is_some());
+
+        let state_a = EntityState {
+            x: 10.0,
+            model: 0xA11CE,
+            ..EntityState::default()
+        };
+        let state_b = EntityState {
+            x: 20.0,
+            model: 0xB0B,
+            ..EntityState::default()
+        };
+        socket_a
+            .send(&datagram::encode_state(token_a, &encode_state(1, &state_a)).unwrap())
+            .await
+            .unwrap();
+        socket_b
+            .send(&datagram::encode_state(token_b, &encode_state(1, &state_b)).unwrap())
+            .await
+            .unwrap();
+        until("UDP player states", || {
+            let a_has_state = server.player(a.id).is_some_and(|player| player.has_state);
+            let b_has_state = server.player(b.id).is_some_and(|player| player.has_state);
+            (a_has_state && b_has_state).then_some(())
+        })
+        .await;
+
+        let snapshot_for = async |socket: &UdpSocket, token: &str| {
+            let mut baseline = Baseline::default();
+            let mut packet = vec![0; 64 * 1024];
+            loop {
+                let length = timeout(ms(1000), socket.recv(&mut packet))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let Some((received_token, frame)) = datagram::decode_snapshot(&packet[..length])
+                else {
+                    continue;
+                };
+                if received_token != token {
+                    continue;
+                }
+                if let Some(snapshot) = decode_snapshot(frame, &baseline) {
+                    baseline = snapshot.baseline();
+                    if !snapshot.players.is_empty() {
+                        break snapshot;
+                    }
+                }
+            }
+        };
+        let snapshot_a = snapshot_for(&socket_a, token_a).await;
+        let snapshot_b = snapshot_for(&socket_b, token_b).await;
+        assert!(snapshot_a
+            .players
+            .iter()
+            .any(|(id, state)| *id == b.id && state.model == state_b.model));
+        assert!(snapshot_b
+            .players
+            .iter()
+            .any(|(id, state)| *id == a.id && state.model == state_a.model));
+
+        server.stop("test over").await;
+        assert_eq!(server.udp_port(), None);
+    });
+}
+
 // ------------------------------------------------------------------------ http
 
 #[test]
@@ -1778,7 +2124,7 @@ fn http_info_json() {
         assert_eq!(
             res.body,
             format!(
-                r#"{{"server":"SixM","name":"Info <b>Box</b>","build":"9.9.9","protocol":{PROTOCOL_VERSION},"maxPlayers":12,"tickRate":25,"tags":["rp","eu"],"vars":{{"gametype":"freeroam"}},"resources":["chat","spawn"]}}"#
+                r#"{{"server":"SixM","name":"Info <b>Box</b>","build":"9.9.9","protocol":{PROTOCOL_VERSION},"maxPlayers":12,"tickRate":25,"tags":["rp","eu"],"vars":{{"gametype":"freeroam"}},"resources":["chat","spawn"],"rooms":[{{"name":"lobby","players":0,"passwordProtected":false,"public":true,"mode":"freeroam","description":"","owner":null,"maxPlayers":0,"teams":[],"members":[]}}]}}"#
             )
         );
     });
@@ -2424,6 +2770,93 @@ fn voice_reaches_the_players_in_voice_range_and_nobody_else() {
         assert!(far.voices().is_empty());
         assert!(speaker.voices().is_empty());
         server.stop("test over").await;
+    });
+}
+
+#[test]
+fn room_voice_isolated_to_current_room_and_does_not_require_nearby_voice() {
+    run(async {
+        let (server, port) = start(ServerOptions {
+            voice_range: 0.0,
+            ..options()
+        })
+        .await;
+        let speaker = Client::join(port, "Speaker").await;
+        let listener = Client::join(port, "Listener").await;
+        let isolated = Client::join_in_room(port, "Other", "other-room", "").await;
+        speaker.channel_voice(sixm_protocol::VoiceChannel::Space, 17, &[7, 8, 9]);
+        let heard = until("room voice", || {
+            listener.channel_voices().into_iter().next()
+        })
+        .await;
+        assert_eq!(
+            heard,
+            (
+                speaker.id,
+                sixm_protocol::VoiceChannel::Space,
+                17,
+                vec![7, 8, 9]
+            )
+        );
+        assert!(isolated.channel_voices().is_empty());
+        assert!(speaker.channel_voices().is_empty());
+        server.stop("test over").await;
+    });
+}
+
+#[test]
+fn private_messages_wait_for_the_recipient_and_are_removed_after_ack() {
+    run(async {
+        let profiles =
+            std::env::temp_dir().join(format!("sixm-mail-profile-{}.json", std::process::id()));
+        let mail = profiles.with_file_name("sixm-private-messages.json");
+        let _ = std::fs::remove_file(&profiles);
+        let _ = std::fs::remove_file(&mail);
+        let (server, port) = start(ServerOptions {
+            player_profiles_path: Some(profiles.clone()),
+            ..options()
+        })
+        .await;
+        let sender = Client::join(port, "Sender").await;
+        let recipient = Client::join(port, "Recipient").await;
+        let uuid = recipient.welcome["profile"]["playerUuid"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let resume_key = recipient.welcome["profile"]["resumeKey"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        recipient.close();
+        until("recipient disconnect", || {
+            (server.player_count() == 1).then_some(())
+        })
+        .await;
+
+        sender.event("chat:send", json!(["private", uuid, "saved while offline"]));
+        let echo = sender.next_named_event("chat:channelMessage").await;
+        assert_eq!(echo["args"][0], "private");
+        assert!(mail.is_file());
+
+        let resumed = Client::connect(port).await;
+        resumed.send(
+            json!({"t":"hello","proto":PROTOCOL_VERSION,"name":"Recipient","token":resume_key}),
+        );
+        resumed.next("welcome").await;
+        let message = resumed.next("privateMail").await;
+        assert_eq!(message["from"], "Sender");
+        assert_eq!(message["text"], "saved while offline");
+        resumed.send(json!({"t":"privateMailAck","id":message["id"]}));
+        until("mail acknowledgement saved", || {
+            std::fs::read_to_string(&mail)
+                .ok()
+                .filter(|text| text.contains("\"players\":{}"))
+                .map(|_| ())
+        })
+        .await;
+        server.stop("test over").await;
+        let _ = std::fs::remove_file(profiles);
+        let _ = std::fs::remove_file(mail);
     });
 }
 

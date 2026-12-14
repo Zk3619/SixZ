@@ -42,6 +42,35 @@ pub struct Settings {
     pub history: Vec<Recent>,
     /// The optional game runtime used for development (`docs/runtimes.md`).
     pub runtime: crate::runtime::RuntimeSettings,
+    /// Local server profile. Server files live beside this settings file.
+    pub local_server: LocalServerSettings,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct LocalServerSettings {
+    pub name: String,
+    pub port: u16,
+    /// Private local-server join password.
+    pub password: String,
+    /// IP address to bind. `0.0.0.0` listens on every IPv4 interface.
+    #[serde(default = "default_local_server_bind_address")]
+    pub bind_address: String,
+}
+
+fn default_local_server_bind_address() -> String {
+    "0.0.0.0".into()
+}
+
+impl Default for LocalServerSettings {
+    fn default() -> Self {
+        Self {
+            name: "SixM Local".into(),
+            port: crate::DEFAULT_GAME_PORT,
+            password: String::new(),
+            bind_address: default_local_server_bind_address(),
+        }
+    }
 }
 
 impl Default for Settings {
@@ -52,6 +81,7 @@ impl Default for Settings {
             favorites: Vec::new(),
             history: Vec::new(),
             runtime: Default::default(),
+            local_server: Default::default(),
         }
     }
 }
@@ -90,6 +120,22 @@ impl Settings {
         self.player_name = clean_text(&self.player_name, MAX_PLAYER_NAME);
         if self.player_name.is_empty() {
             self.player_name = "Player".to_string();
+        }
+        self.local_server.name = clean_text(&self.local_server.name, 48);
+        if self.local_server.name.is_empty() {
+            self.local_server.name = "SixM Local".into();
+        }
+        if self.local_server.port == 0 {
+            self.local_server.port = crate::DEFAULT_GAME_PORT;
+        }
+        self.local_server.bind_address = clean_text(&self.local_server.bind_address, 64);
+        if self
+            .local_server
+            .bind_address
+            .parse::<std::net::IpAddr>()
+            .is_err()
+        {
+            self.local_server.bind_address = default_local_server_bind_address();
         }
 
         let mut masters = Vec::new();
@@ -222,6 +268,7 @@ mod tests {
                 })
                 .collect(),
             runtime: Default::default(),
+            local_server: Default::default(),
         };
         settings.tidy();
         assert_eq!(settings.player_name, "Player");

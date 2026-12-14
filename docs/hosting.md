@@ -7,7 +7,8 @@ public: SixM is pre-alpha.
 
 - A machine that stays on, running 64-bit Windows or Linux. Use the release archive for your system, or build from
   source on any system with a Rust toolchain (see the [README](../README.md#quick-start)).
-- One **TCP** port, `30120` by default. HTTP and the game connection share it. No UDP port is used.
+- One **TCP** port, `30120` by default, for HTTP, WebSocket control and reliable fallback. Add `endpoint_add_udp
+  "0.0.0.0:30120"` to `server.cfg` to enable UDP player-state traffic. TCP and UDP can share the port number.
 - Little else. `sixm-server` is a single executable (about 4 MB on Windows) with nothing to install beside it,
   and a full 32-player server measured about 13 MB of memory on a Windows desktop PC.
 
@@ -73,11 +74,19 @@ sha256sum --ignore-missing -c SHA256SUMS.txt
 
 ## Let players on your network join
 
+For IPv4 bind to `0.0.0.0`; for IPv6 bind to `[::]` in both `endpoint_add_tcp` and `endpoint_add_udp`. The launcher
+can list interface addresses for both families. Forward or allow the configured TCP and UDP ports in the firewall.
+UDP state packets are authenticated to a joined TCP session and fall back to TCP when UDP is blocked. Direct P2P
+NAT traversal is not available; clients connect to the server address.
+
 Players connect to the server machine's local address, for example `192.168.1.20`:
 
 ```powershell
 .\sixm-client.exe --host 192.168.1.20 --name Alice
 ```
+
+One server can host separate multiplayer worlds at once. See [Rooms](rooms.md) for joining a named room, room
+passwords, the room directory, and resource APIs.
 
 On Windows the firewall asks the first time the server runs; allow it on the network types you use. To add the rule
 yourself, run this in an administrator PowerShell:
@@ -205,6 +214,28 @@ Resources that store data need `sql_connection` in `server.cfg` (see
 - **Keep it on a local disk.** SQLite's file locking is not reliable on network shares.
 - The account the server runs as needs to write to the file and to its folder.
 - Every resource can read and change every table. Only run resources you trust.
+
+### Shared world progress
+
+The bundled `worldstate` resource keeps shared, server-owned values in `sixm-world.db` by default. It uses the
+configured `sql_connection` file when one is set. Its SQLite table is keyed by `worldstate_id` and state key; each
+successful write increments a revision, and clients receive an initial paginated snapshot followed by live changes.
+
+Gameplay resources write progress on the server with `exports.worldstate:set(key, value, expectedRevision)`.
+Database work resumes asynchronously, so the export's immediate return is not a commit acknowledgement. On
+successful commit, server resources receive `worldstate:serverChanged(entry)`; failed compare-and-swap writes emit
+`worldstate:serverWriteFailed(key, reason)`. Client resources can read their local cache with
+`exports.worldstate:get(key)` and subscribe with `exports.worldstate:onChanged(callback)`. Client scripts cannot
+write shared state. Validate mission completion, map exploration and event outcomes in server-side gameplay
+resources before writing them; the world-state store does not infer game progress from the save files or validate
+gameplay rules on its own.
+
+Use namespaced keys such as `mission:prologue`, `event:port_battle` and `map:fog:tile_x_y`. Keep each value at or below 16 KiB; store large fog maps as separate
+tiles or chunks. Values are JSON. Writes use optimistic revisions: pass `0` to create a key, or the revision
+returned by `get` to update it. A stale revision returns `false, 'revision_conflict'`.
+
+Stop the server before copying `sixm-world.db`, or use SQLite's `.backup` command while it is running. Save data is
+per server database and `worldstate_id`; it does not read, modify or mirror the local game's opaque binary save.
 
 ## What has been tested
 

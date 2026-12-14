@@ -3,5 +3,5 @@
   "identifier": "default",
   "description": "What the launcher's own window may ask of the app: its commands and its events. No file, shell or network access from the page.",
   "windows": ["main"],
-  "permissions": ["core:default"]
+  "permissions": ["core:default", "dialog:allow-open"]
 }

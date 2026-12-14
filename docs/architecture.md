@@ -11,7 +11,7 @@ flowchart LR
     WEB["Browser / tools"]
   end
 
-  subgraph Server["sixm-server, one TCP port (30120)"]
+  subgraph Server["sixm-server, TCP plus optional UDP (30120)"]
     WS["WebSocket endpoint"]
     HTTP["HTTP endpoints"]
     CORE["Server core"]
@@ -24,6 +24,8 @@ flowchart LR
 
   HC <-->|"JSON control + binary state"| WS
   GC -.->|same protocol| WS
+  HC <-->|"state snapshots after association"| CORE
+  GC -.->|"optional UDP state"| CORE
   WEB -->|GET| HTTP
   WS <--> CORE
   HTTP --> CORE
@@ -51,6 +53,13 @@ operator's console commands are in `config.rs` and `app.rs`.
 thread that owns the SQLite connection; the answer comes back over a channel and is handed to the script's
 callback at the start of a later tick. Scripts get no file access: the worker refuses statements that would open
 another file, and it enforces the time and size limits.
+
+**Shared world state** (`resources/[core]/worldstate`). The bundled resource stores JSON values in the server's
+SQLite database, versions each key, serves paginated snapshots and broadcasts committed changes to connected
+clients. Only server resources can write; mission, fog-of-war and event producers must validate game outcomes and
+call its exports. This is a generic persistence and replication layer, not a parser for the local game's save
+format. Database-backed writes resume asynchronously and announce committed updates through the
+`worldstate:serverChanged` server event before broadcasting them to clients.
 
 **Lua runtimes** (`crates/sixm-lua`). Each resource runs in its own Lua 5.4 state. The interpreter is the reference
 Lua 5.4 implementation, embedded through [mlua](https://github.com/mlua-rs/mlua) and compiled into the executable,
@@ -94,6 +103,11 @@ needs a system web view to build. See [launcher.md](launcher.md).
 **Shared protocol** (`crates/sixm-protocol`). `src/lib.rs` defines the message types and binary layouts used by
 both sides. See [protocol.md](protocol.md).
 
+**State transport.** TCP/WebSocket carries the session handshake, control messages and a reliable state fallback.
+When enabled, a per-session token associates a UDP socket address; player state then travels over UDP and snapshots
+return over UDP. The server supports IPv4 or IPv6 according to its configured bind address. Direct peer-to-peer
+connections are not implemented: there is no signaling, STUN/ICE hole punching or TURN-style relay negotiation.
+
 ## Threading
 
 The server and the client are single-threaded. Each runs a tokio current-thread runtime that drives the sockets,
@@ -113,7 +127,7 @@ inside `sixm_client_pump`. Name lookups for the connection use tokio's blocking 
 |---|---|
 | Language | Rust (edition 2021, minimum version 1.80), one Cargo workspace |
 | Async runtime | `tokio`, current-thread |
-| Networking | WebSocket over TCP (`tokio-tungstenite`), HTTP/1 with `hyper` on the same port |
+| Networking | WebSocket/HTTP control over TCP; optional authenticated UDP state channel; IPv4/IPv6 bind addresses |
 | Scripting | Lua 5.4 through `mlua`, built from the vendored Lua sources |
 | Database | SQLite through `rusqlite`, built from the bundled SQLite sources (Cargo feature `sqlite`, on by default) |
 | Launcher | Tauri 2; the window is static HTML, CSS and JavaScript with no framework |
@@ -185,7 +199,7 @@ client executables, `sixm-master`, the embeddable library with `include/sixm.h`,
 
 ## What is not here
 
-Nothing that runs the game, and nothing that gets into it: SixM's own in-game host has not been started, and
-SixM does not use other projects' hooks. Nothing draws remote players. None of the game-facing code has been run
-in the game.
+Nothing that runs the game. The in-game host is the client pumped from the local emulator's update thread when
+`SIXM_HOST` is set; it sends the camera pose and refuses every native. SixM does not use other projects' hooks.
+Nothing draws remote players.
 See [game-integration.md](game-integration.md) and the roadmap in the [README](../README.md#roadmap).

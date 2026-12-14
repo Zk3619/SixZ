@@ -1,8 +1,12 @@
 local MAX_LENGTH = GetConvarInt('chat_max_length', 200)
 
-local function broadcast(author, text)
+local function broadcast(author, text, room)
   print(('%s: %s'):format(author, text))
-  TriggerClientEvent('chat:message', -1, author, text)
+  if room then
+    TriggerClientEventInRoom('chat:message', room, -1, author, text)
+  else
+    TriggerClientEvent('chat:message', -1, author, text)
+  end
 end
 
 -- A player sent a line of chat.
@@ -11,7 +15,7 @@ RegisterNetEvent('chat:send', function(text)
   if type(text) ~= 'string' then return end
   text = text:gsub('%c', ''):sub(1, MAX_LENGTH)
   if text:match('^%s*$') then return end
-  broadcast(GetPlayerName(player) or ('player ' .. player), text)
+  broadcast(GetPlayerName(player) or ('player ' .. player), text, GetPlayerRoom(player))
 end)
 
 -- `say <text>` from the server console. Restricted: players cannot run it.
@@ -23,4 +27,8 @@ end, true)
 -- Other resources can post to chat:  exports.chat:announce('Server restarting')
 exports('announce', function(text)
   broadcast('server', tostring(text))
+end)
+
+exports('announceInRoom', function(room, text)
+  broadcast('server', tostring(text), tostring(room))
 end)

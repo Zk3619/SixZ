@@ -37,12 +37,19 @@ pub struct ParsedConfig {
 
 /// Server settings found in a config. Only what was actually configured is `Some`,
 /// so defaults are never clobbered.
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Clone, PartialEq, Default)]
 pub struct Settings {
     pub name: Option<String>,
+    /// Private join password; never exposed as a convar or public server variable.
+    pub password: Option<String>,
+    pub accounts_enabled: Option<bool>,
+    pub require_account: Option<bool>,
     pub max_players: Option<u32>,
     pub port: Option<u16>,
     pub host: Option<String>,
+    /// Optional UDP state channel port. It is independent from the TCP listener
+    /// and may use the same numeric port.
+    pub udp_port: Option<u16>,
     pub tick_rate: Option<u32>,
     pub stream_distance: Option<f32>,
     /// How far a player's voice carries, in metres (`sv_voicedistance`). 0 turns voice off.
@@ -62,6 +69,27 @@ pub struct Settings {
     pub listing_secure: Option<bool>,
     /// The `sql_*` settings of the `DB` script API.
     pub sql: SqlSettings,
+}
+
+impl std::fmt::Debug for Settings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Settings")
+            .field("name", &self.name)
+            .field("password", &self.password.as_ref().map(|_| "<set>"))
+            .field("max_players", &self.max_players)
+            .field("port", &self.port)
+            .field("host", &self.host)
+            .field("udp_port", &self.udp_port)
+            .field("tick_rate", &self.tick_rate)
+            .field("stream_distance", &self.stream_distance)
+            .field("trusted_proxies", &self.trusted_proxies)
+            .field("tags", &self.tags)
+            .field("masters", &self.masters)
+            .field("listing_address", &self.listing_address)
+            .field("listing_secure", &self.listing_secure)
+            .field("sql", &self.sql)
+            .finish()
+    }
 }
 
 /// Database settings. They are private to the host: unlike other settings they
@@ -451,6 +479,23 @@ enum ConvarKind {
 
 fn set_convar(cfg: &mut AppliedConfig, line: usize, key: &str, value: String, kind: ConvarKind) {
     let lower = key.to_lowercase();
+    if lower == "sv_password" {
+        if kind != ConvarKind::Private {
+            cfg.errors.push(ConfigError {
+                line,
+                message: "sv_password is private and cannot be published or replicated".into(),
+            });
+        } else if value.len() > 128 || value.chars().any(char::is_control) {
+            cfg.errors.push(ConfigError {
+                line,
+                message: "sv_password must be at most 128 bytes and contain no control characters"
+                    .into(),
+            });
+        } else {
+            cfg.settings.password = (!value.is_empty()).then_some(value);
+        }
+        return;
+    }
     if is_sql_setting(&lower) {
         // Host-only: applied, but never stored where a script or `/info.json` could read it.
         let result = if kind == ConvarKind::Public {
@@ -500,6 +545,21 @@ pub fn apply_config(commands: &[Command]) -> AppliedConfig {
             cfg.errors.push(ConfigError { line, message })
         };
         match name.as_str() {
+            "sv_accounts" | "sv_requireaccount" => {
+                let parsed = match args.as_slice() {
+                    [v] => match v.to_ascii_lowercase().as_str() {
+                        "1" | "true" | "yes" | "on" => Some(true),
+                        "0" | "false" | "no" | "off" => Some(false),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                match parsed {
+                    Some(v) if name == "sv_accounts" => cfg.settings.accounts_enabled = Some(v),
+                    Some(v) => cfg.settings.require_account = Some(v),
+                    _ => error(&mut cfg, format!("{name} expects true or false")),
+                }
+            }
             "set" | "setr" | "sets" => {
                 if args.len() < 2 {
                     error(&mut cfg, format!("{name} expects a name and a value"));
@@ -550,10 +610,29 @@ pub fn apply_config(commands: &[Command]) -> AppliedConfig {
                     ),
                 }
             }
-            // Accepted for familiarity; SixM only listens on TCP (WebSocket).
-            "endpoint_add_udp" => {}
+            "endpoint_add_udp" => {
+                let endpoint = match args.as_slice() {
+                    [value] => parse_endpoint(value),
+                    _ => None,
+                };
+                match endpoint {
+                    Some((host, port)) => {
+                        cfg.settings.udp_port = Some(port);
+                        // UDP follows the TCP bind address unless it explicitly
+                        // appears before endpoint_add_tcp in a config file.
+                        if cfg.settings.host.is_none() {
+                            cfg.settings.host = host;
+                        }
+                    }
+                    None => error(
+                        &mut cfg,
+                        "endpoint_add_udp expects \"host:port\" with a port between 0 and 65535"
+                            .to_string(),
+                    ),
+                }
+            }
             // Bare form: `sv_hostname "My Server"`.
-            _ if is_setting_convar(name) || is_sql_setting(name) => {
+            _ if is_setting_convar(name) || is_sql_setting(name) || name == "sv_password" => {
                 if args.is_empty() {
                     error(&mut cfg, format!("{name} expects a value"));
                 } else {

@@ -10,7 +10,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde::Serialize;
-use sixm_client::{Client, ClientListener, ClientOptions};
+use sixm_client::{
+    Client, ClientListener, ClientOptions, FriendAction, FriendEntry, PartyAction, PartyInfo,
+    RoomAction, RoomInfo,
+};
 use sixm_master::split_address;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -63,6 +66,9 @@ pub struct SessionState {
     /// Milliseconds, or -1 before the first measurement.
     pub ping: i32,
     pub players: Vec<SessionPlayer>,
+    pub room: Option<RoomInfo>,
+    pub party: Option<PartyInfo>,
+    pub friends: Vec<FriendEntry>,
     /// A game is attached, so scripts can call natives. Always false today:
     /// the launcher's own client has no game behind it.
     pub game_attached: bool,
@@ -83,9 +89,18 @@ enum Request {
         address: String,
         secure: bool,
         name: String,
+        password: String,
+        room: String,
+        room_password: String,
+        account_name: Option<String>,
+        account_password: Option<String>,
+        account_register: bool,
     },
     Disconnect,
     Line(String),
+    RoomAction(RoomAction),
+    PartyAction(PartyAction),
+    FriendAction(FriendAction),
     Shutdown,
 }
 
@@ -110,10 +125,57 @@ impl Session {
 
     /// Join a server, leaving the current one first.
     pub fn connect(&self, address: &str, secure: bool, name: &str) {
+        self.connect_with_password(address, secure, name, "");
+    }
+
+    pub fn connect_with_password(&self, address: &str, secure: bool, name: &str, password: &str) {
+        self.connect_to_room(address, secure, name, password, "lobby", "");
+    }
+
+    pub fn connect_to_room(
+        &self,
+        address: &str,
+        secure: bool,
+        name: &str,
+        password: &str,
+        room: &str,
+        room_password: &str,
+    ) {
+        self.connect_to_room_account(
+            address,
+            secure,
+            name,
+            password,
+            room,
+            room_password,
+            None,
+            None,
+            false,
+        );
+    }
+
+    pub fn connect_to_room_account(
+        &self,
+        address: &str,
+        secure: bool,
+        name: &str,
+        password: &str,
+        room: &str,
+        room_password: &str,
+        account_name: Option<&str>,
+        account_password: Option<&str>,
+        account_register: bool,
+    ) {
         let _ = self.requests.send(Request::Connect {
             address: address.to_string(),
             secure,
             name: name.to_string(),
+            password: password.to_string(),
+            room: room.to_string(),
+            room_password: room_password.to_string(),
+            account_name: account_name.map(str::to_owned),
+            account_password: account_password.map(str::to_owned),
+            account_register,
         });
     }
 
@@ -124,6 +186,17 @@ impl Session {
     /// Run a command line on the server's resources, as if typed in the game.
     pub fn line(&self, line: &str) {
         let _ = self.requests.send(Request::Line(line.to_string()));
+    }
+
+    pub fn room_action(&self, action: RoomAction) {
+        let _ = self.requests.send(Request::RoomAction(action));
+    }
+
+    pub fn party_action(&self, action: PartyAction) {
+        let _ = self.requests.send(Request::PartyAction(action));
+    }
+    pub fn friend_action(&self, action: FriendAction) {
+        let _ = self.requests.send(Request::FriendAction(action));
     }
 }
 
@@ -144,6 +217,7 @@ struct Shared {
     attempt: RefCell<Option<JoinHandle<()>>>,
     /// The last state reported, so only changes are sent.
     reported: RefCell<SessionState>,
+    friends: RefCell<Vec<FriendEntry>>,
     /// What is being joined or is joined.
     target: RefCell<(String, bool)>,
 }
@@ -187,6 +261,12 @@ impl Shared {
                     player_name: client.name(),
                     ping: client.ping(),
                     players,
+                    room: client
+                        .rooms()
+                        .into_iter()
+                        .find(|room| room.name == client.room()),
+                    party: client.party(),
+                    friends: self.friends.borrow().clone(),
                     game_attached: client.has_game(),
                 }
             }
@@ -232,6 +312,46 @@ struct Listener {
 }
 
 impl ClientListener for Listener {
+    fn net_event(&self, name: &str, args: &[sixm_client::Json]) {
+        let Some(shared) = self.shared.upgrade() else {
+            return;
+        };
+        match name {
+            "chat:channelMessage" if args.len() >= 3 => shared.log(
+                Level::Info,
+                format!(
+                    "[{}] {}: {}",
+                    args[0].as_str().unwrap_or("chat"),
+                    args[1].as_str().unwrap_or("server"),
+                    args[2].as_str().unwrap_or_default()
+                ),
+            ),
+            "chat:offlineMessage" if args.len() >= 3 => shared.log(
+                Level::Info,
+                format!(
+                    "[private, offline] {}: {}",
+                    args[1].as_str().unwrap_or("player"),
+                    args[2].as_str().unwrap_or_default()
+                ),
+            ),
+            "chat:error" => shared.log(
+                Level::Warn,
+                args.first()
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Chat request failed."),
+            ),
+            _ => {}
+        }
+    }
+    fn friends_update(&self, friends: &[FriendEntry], error: Option<&str>) {
+        if let Some(shared) = self.shared.upgrade() {
+            *shared.friends.borrow_mut() = friends.to_vec();
+            if let Some(error) = error {
+                shared.log(Level::Error, error)
+            }
+            shared.report();
+        }
+    }
     fn print(&self, line: &str) {
         if let Some(shared) = self.shared.upgrade() {
             let level = if line.contains("script error in") {
@@ -272,7 +392,18 @@ impl ClientListener for Listener {
     }
 }
 
-async fn connect(shared: Rc<Shared>, address: String, secure: bool, name: String) {
+async fn connect(
+    shared: Rc<Shared>,
+    address: String,
+    secure: bool,
+    name: String,
+    password: String,
+    room: String,
+    room_password: String,
+    account_name: Option<String>,
+    account_password: Option<String>,
+    account_register: bool,
+) {
     let Some((host, port)) = split_address(&address, crate::DEFAULT_GAME_PORT) else {
         shared.log(Level::Error, format!("{address} is not a server address."));
         return;
@@ -284,8 +415,16 @@ async fn connect(shared: Rc<Shared>, address: String, secure: bool, name: String
         name,
         build: format!("sixm-launcher/{}", sixm_client::VERSION),
         secure,
+        state_transport: sixm_client::StateTransport::Udp,
         run_scripts: true,
         allow_natives: false,
+        resume_key: None,
+        password: (!password.is_empty()).then_some(password),
+        room: Some(room),
+        room_password: (!room_password.is_empty()).then_some(room_password),
+        account_name,
+        account_password,
+        account_register,
     };
     let listener = Rc::new(Listener {
         shared: Rc::downgrade(&shared),
@@ -335,6 +474,7 @@ fn run(mut inbox: mpsc::UnboundedReceiver<Request>, sink: Sink) {
                 ping: -1,
                 ..SessionState::default()
             }),
+            friends: RefCell::new(Vec::new()),
             target: RefCell::new((String::new(), false)),
         });
         let mut ticker = tokio::time::interval(REPORT_INTERVAL);
@@ -342,11 +482,11 @@ fn run(mut inbox: mpsc::UnboundedReceiver<Request>, sink: Sink) {
         loop {
             tokio::select! {
                 request = inbox.recv() => match request {
-                    Some(Request::Connect { address, secure, name }) => {
+                    Some(Request::Connect { address, secure, name, password, room, room_password, account_name, account_password, account_register }) => {
                         shared.leave("Joining another server.");
                         *shared.client.borrow_mut() = None;
                         *shared.target.borrow_mut() = (address.clone(), secure);
-                        let attempt = tokio::task::spawn_local(connect(shared.clone(), address, secure, name));
+                        let attempt = tokio::task::spawn_local(connect(shared.clone(), address, secure, name, password, room, room_password, account_name, account_password, account_register));
                         *shared.attempt.borrow_mut() = Some(attempt);
                         shared.report();
                     }
@@ -369,6 +509,23 @@ fn run(mut inbox: mpsc::UnboundedReceiver<Request>, sink: Sink) {
                                 "Not connected, so there is no server to send that to. Type help for the launcher's own commands.",
                             ),
                         }
+                    }
+                    Some(Request::RoomAction(action)) => {
+                        if let Some(client) = shared.client.borrow().clone().filter(Client::is_connected) {
+                            client.room_action(action);
+                        } else {
+                            shared.log(Level::Warn, "Connect to a server before managing rooms.");
+                        }
+                    }
+                    Some(Request::PartyAction(action)) => {
+                        if let Some(client) = shared.client.borrow().clone().filter(Client::is_connected) {
+                            client.party_action(action);
+                        } else {
+                            shared.log(Level::Warn, "Connect to a server before managing a party.");
+                        }
+                    }
+                    Some(Request::FriendAction(action)) => {
+                        if let Some(client)=shared.client.borrow().clone().filter(Client::is_connected){client.friend_action(action)}else{shared.log(Level::Warn,"Connect to a server before managing friends.");}
                     }
                     Some(Request::Shutdown) | None => {
                         shared.leave("Quit.");

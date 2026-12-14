@@ -67,7 +67,7 @@ pub enum RuntimeCommand {
 pub const RUNTIME_HELP: &str = "\
 An optional, separate program that runs the game, for development. Experimental.
 runtime                      what is chosen, whether it was found, what is wrong
-runtime use larp|gimzzy|none choose a runtime, or none
+runtime use larp|gimzzy|zlarp|none choose a runtime, or none
 runtime path <folder>|auto   where it is installed (auto: look in the usual places)
 runtime game <folder>|auto   your own copy of the game (auto: what the runtime's setup saved)
 runtime profile <name>|auto  the console model it shows the game (series-x, series-s)

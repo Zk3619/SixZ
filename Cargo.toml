@@ -17,6 +17,7 @@ sixm-client = { path = "crates/sixm-client" }
 sixm-master = { path = "crates/sixm-master" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+argon2 = "0.5"
 
 [profile.release]
 opt-level = 3

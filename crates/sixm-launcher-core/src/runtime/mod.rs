@@ -8,8 +8,8 @@
 //!
 //! Everything a runtime needs to answer is in [`GameRuntime`], so one can be
 //! added or removed without touching the rest of the launcher. Today there is
-//! the `larp` family in [`larp`]: LARP and the GIMZZY build of it. An official
-//! PC release of the game would be another.
+//! the `larp` family in [`larp`]: LARP, GIMZZY and the local zlarp adapter. An
+//! official PC release of the game would be another.
 
 pub mod larp;
 pub mod process;
@@ -19,7 +19,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 /// What the player chose about runtimes. Part of the launcher's settings file.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct RuntimeSettings {
     /// Which runtime to use: a [`GameRuntime::id`], or empty for none.
@@ -32,6 +32,42 @@ pub struct RuntimeSettings {
     pub profile: String,
     /// Ask the runtime not to load the mods in its own folders.
     pub no_mods: bool,
+    /// SixM server to join from the injected game client. Empty disables it.
+    pub server: String,
+    /// Connect to the selected server through TLS.
+    pub secure: bool,
+    /// Logical room to join from the embedded game client.
+    pub room: String,
+    /// Server password for the embedded game client.
+    pub password: String,
+    /// Room password, when the selected room is protected.
+    pub room_password: String,
+    /// Let the game-side client run server scripts.
+    pub run_scripts: bool,
+    /// Permit native calls (currently not implemented by zlarp).
+    pub allow_natives: bool,
+    /// Virtual-key name for opening in-game chat.
+    pub chat_key: String,
+}
+
+impl Default for RuntimeSettings {
+    fn default() -> Self {
+        Self {
+            kind: String::new(),
+            path: String::new(),
+            game_dir: String::new(),
+            profile: String::new(),
+            no_mods: false,
+            server: String::new(),
+            secure: false,
+            room: "lobby".into(),
+            password: String::new(),
+            room_password: String::new(),
+            run_scripts: true,
+            allow_natives: false,
+            chat_key: "T".into(),
+        }
+    }
 }
 
 impl RuntimeSettings {
@@ -50,6 +86,45 @@ impl RuntimeSettings {
         self.path = clean(&self.path);
         self.game_dir = clean(&self.game_dir);
         self.profile = self.profile.trim().to_ascii_lowercase();
+        self.server = self
+            .server
+            .trim()
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(255)
+            .collect();
+        self.room = self
+            .room
+            .trim()
+            .chars()
+            .filter(|c| !c.is_control() && *c != '/' && *c != '\\')
+            .take(32)
+            .collect();
+        if self.room.is_empty() {
+            self.room = "lobby".into();
+        }
+        self.password = self
+            .password
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(128)
+            .collect();
+        self.room_password = self
+            .room_password
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(128)
+            .collect();
+        self.chat_key = self
+            .chat_key
+            .trim()
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .take(16)
+            .collect();
+        if self.chat_key.is_empty() {
+            self.chat_key = "T".into();
+        }
         match find(&self.kind) {
             Some(runtime) => {
                 if !runtime.profiles().contains(&self.profile.as_str()) {
@@ -209,7 +284,7 @@ pub trait GameRuntime: Send + Sync {
     fn plan(&self, install: &Install, settings: &RuntimeSettings) -> Result<LaunchPlan, String>;
 }
 
-static KNOWN: &[&dyn GameRuntime] = &[&larp::LARP, &larp::GIMZZY];
+static KNOWN: &[&dyn GameRuntime] = &[&larp::LARP, &larp::GIMZZY, &larp::ZLARP];
 
 /// Every runtime this launcher knows.
 pub fn known() -> &'static [&'static dyn GameRuntime] {
@@ -232,6 +307,7 @@ mod tests {
             game_dir: "D:\\game\u{7}".into(),
             profile: "Series-S".into(),
             no_mods: true,
+            ..RuntimeSettings::default()
         };
         settings.tidy();
         assert_eq!(settings.kind, "larp");

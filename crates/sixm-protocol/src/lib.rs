@@ -9,12 +9,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub mod command;
+pub mod datagram;
 
 /// 3: snapshot entries carry only the fields that changed since the previous
 /// snapshot sent to the same client ([`encode_snapshot`]).
 /// 4: snapshots carry shared entities (vehicles) after the players.
 /// 5: player entries carry the vehicle and seat the server gave them.
-pub const PROTOCOL_VERSION: u32 = 5;
+pub const PROTOCOL_VERSION: u32 = 7;
 pub const DEFAULT_PORT: u16 = 30120;
 
 pub const MAX_NAME_LENGTH: usize = 32;
@@ -36,6 +37,40 @@ pub mod bin {
     pub const VOICE: u8 = 4;
     /// server -> client: one frame of another player's voice, for those in voice range.
     pub const VOICE_FROM: u8 = 5;
+    /// client -> server: encoded voice frame and an explicit chat scope.
+    pub const VOICE_CHANNEL: u8 = 6;
+    /// server -> client: encoded voice frame from a player and its scope.
+    pub const VOICE_CHANNEL_FROM: u8 = 7;
+}
+
+/// Server-authorized voice recipient scopes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum VoiceChannel {
+    Nearby,
+    Party,
+    Team,
+    Space,
+}
+
+impl VoiceChannel {
+    fn wire_id(self) -> u8 {
+        match self {
+            Self::Nearby => 0,
+            Self::Party => 1,
+            Self::Team => 2,
+            Self::Space => 3,
+        }
+    }
+    fn from_wire(id: u8) -> Option<Self> {
+        match id {
+            0 => Some(Self::Nearby),
+            1 => Some(Self::Party),
+            2 => Some(Self::Team),
+            3 => Some(Self::Space),
+            _ => None,
+        }
+    }
 }
 
 /// Bit flags in [`EntityState::flags`].
@@ -604,6 +639,8 @@ pub fn decode_snapshot(buf: &[u8], baseline: &Baseline) -> Option<Snapshot> {
 pub const MAX_VOICE_PAYLOAD: usize = 1024;
 const VOICE_HEADER: usize = 1 + 2; // type + seq
 const VOICE_FROM_HEADER: usize = 1 + 2 + 2; // type + speaker + seq
+const VOICE_CHANNEL_HEADER: usize = 1 + 1 + 2; // type + channel + seq
+const VOICE_CHANNEL_FROM_HEADER: usize = 1 + 2 + 1 + 2; // type + speaker + channel + seq
 
 /// client -> server. The payload is encoded audio the server does not look
 /// into. `None` when it is empty or longer than [`MAX_VOICE_PAYLOAD`].
@@ -658,11 +695,279 @@ pub fn decode_voice_from(buf: &[u8]) -> Option<(u16, u16, &[u8])> {
     ))
 }
 
+/// Encode one channel-scoped voice frame.
+pub fn encode_voice_channel(channel: VoiceChannel, seq: u16, payload: &[u8]) -> Option<Vec<u8>> {
+    if payload.is_empty() || payload.len() > MAX_VOICE_PAYLOAD {
+        return None;
+    }
+    let mut out = Vec::with_capacity(VOICE_CHANNEL_HEADER + payload.len());
+    out.extend_from_slice(&[bin::VOICE_CHANNEL, channel.wire_id()]);
+    out.extend_from_slice(&seq.to_le_bytes());
+    out.extend_from_slice(payload);
+    Some(out)
+}
+
+/// Decode a channel-scoped client voice frame.
+pub fn decode_voice_channel(buf: &[u8]) -> Option<(VoiceChannel, u16, &[u8])> {
+    if buf.len() <= VOICE_CHANNEL_HEADER
+        || buf.len() > VOICE_CHANNEL_HEADER + MAX_VOICE_PAYLOAD
+        || buf[0] != bin::VOICE_CHANNEL
+    {
+        return None;
+    }
+    Some((
+        VoiceChannel::from_wire(buf[1])?,
+        u16::from_le_bytes([buf[2], buf[3]]),
+        &buf[VOICE_CHANNEL_HEADER..],
+    ))
+}
+
+/// Encode a channel-scoped voice frame for a listener.
+pub fn encode_voice_channel_from(
+    speaker: u16,
+    channel: VoiceChannel,
+    seq: u16,
+    payload: &[u8],
+) -> Option<Vec<u8>> {
+    if payload.is_empty() || payload.len() > MAX_VOICE_PAYLOAD {
+        return None;
+    }
+    let mut out = Vec::with_capacity(VOICE_CHANNEL_FROM_HEADER + payload.len());
+    out.push(bin::VOICE_CHANNEL_FROM);
+    out.extend_from_slice(&speaker.to_le_bytes());
+    out.push(channel.wire_id());
+    out.extend_from_slice(&seq.to_le_bytes());
+    out.extend_from_slice(payload);
+    Some(out)
+}
+
+/// Decode `(speaker, channel, seq, payload)` from a relayed voice frame.
+pub fn decode_voice_channel_from(buf: &[u8]) -> Option<(u16, VoiceChannel, u16, &[u8])> {
+    if buf.len() <= VOICE_CHANNEL_FROM_HEADER
+        || buf.len() > VOICE_CHANNEL_FROM_HEADER + MAX_VOICE_PAYLOAD
+        || buf[0] != bin::VOICE_CHANNEL_FROM
+    {
+        return None;
+    }
+    Some((
+        u16::from_le_bytes([buf[1], buf[2]]),
+        VoiceChannel::from_wire(buf[3])?,
+        u16::from_le_bytes([buf[4], buf[5]]),
+        &buf[VOICE_CHANNEL_FROM_HEADER..],
+    ))
+}
+
 /// One entry of the player list in a `welcome`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PlayerInfo {
     pub id: u16,
     pub name: String,
+}
+
+/// A persisted direct message delivered after the recipient reconnects.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PrivateMail {
+    pub id: String,
+    pub from: String,
+    pub text: String,
+    pub sent_at_ms: u64,
+}
+
+/// A joinable room advertised by a server. Passwords are never included.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoomInfo {
+    pub name: String,
+    pub players: u32,
+    pub password_protected: bool,
+    #[serde(default)]
+    pub public: bool,
+    #[serde(default)]
+    pub mode: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub owner: Option<String>,
+    #[serde(default)]
+    pub max_players: u32,
+    #[serde(default)]
+    pub teams: Vec<RoomTeam>,
+    #[serde(default)]
+    pub members: Vec<RoomMember>,
+    /// A saved story checkpoint is available to the room owner.
+    #[serde(default)]
+    pub story_restore_available: bool,
+}
+
+/// A player party spans the server lobby and room changes; it is separate from
+/// a room's in-game faction or squad selection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PartyInfo {
+    pub id: String,
+    pub name: String,
+    pub leader: u16,
+    pub members: Vec<PartyMember>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PartyMember {
+    pub id: u16,
+    pub name: String,
+    pub leader: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "camelCase")]
+pub enum PartyAction {
+    Create {
+        name: Option<String>,
+    },
+    Invite {
+        player: u16,
+    },
+    Join {
+        invite: String,
+    },
+    Leave {},
+    Kick {
+        player: u16,
+    },
+    JoinRoom {
+        name: String,
+        password: Option<String>,
+        invite: Option<String>,
+    },
+}
+
+/// A configured team/faction offered by a room's selected mode.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoomTeam {
+    pub id: String,
+    pub name: String,
+    pub players: u32,
+    pub max_players: u32,
+}
+
+/// A member visible in the room lobby.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoomMember {
+    pub id: u16,
+    pub name: String,
+    pub owner: bool,
+    pub team: Option<String>,
+}
+
+/// Lobby operations are server-validated against the caller's room role.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "camelCase")]
+pub enum RoomAction {
+    Create {
+        room: RoomCreate,
+    },
+    Update {
+        name: Option<String>,
+        description: Option<String>,
+        public: Option<bool>,
+        password: Option<String>,
+        mode: Option<String>,
+        teams: Option<Vec<RoomTeamConfig>>,
+        max_players: Option<u32>,
+    },
+    Kick {
+        player: u16,
+    },
+    TransferOwner {
+        player: u16,
+    },
+    Invite {
+        player: u16,
+    },
+    SelectTeam {
+        team: Option<String>,
+    },
+    /// Latest game supplied story checkpoint. Only the story room owner may update it.
+    StorySnapshot {
+        snapshot: serde_json::Value,
+    },
+    Join {
+        name: String,
+        password: Option<String>,
+        invite: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoomCreate {
+    pub name: Option<String>,
+    #[serde(default)]
+    pub public: bool,
+    pub password: Option<String>,
+    #[serde(default = "default_room_mode")]
+    pub mode: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub max_players: u32,
+    #[serde(default)]
+    pub teams: Vec<RoomTeamConfig>,
+    /// Ask the server to attach the owner's latest archived story checkpoint.
+    #[serde(default)]
+    pub restore_story: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoomTeamConfig {
+    pub id: String,
+    pub name: String,
+    pub max_players: u32,
+}
+
+fn default_room_mode() -> String {
+    "freeroam".into()
+}
+
+/// Server-owned identity and selected model, restored with the resume token.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlayerProfile {
+    pub player_uuid: String,
+    pub resume_key: String,
+    pub model: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<String>,
+}
+
+/// A friend record is scoped to an account when logged in, or to the local
+/// server profile when accounts are disabled.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FriendEntry {
+    pub id: String,
+    pub name: String,
+    pub note: String,
+    pub group: String,
+    pub online: bool,
+    pub blocked: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "camelCase")]
+pub enum FriendAction {
+    Add { target: String },
+    Remove { target: String },
+    Block { target: String },
+    Unblock { target: String },
+    Note { target: String, note: String },
+    Group { target: String, group: String },
+    InviteParty { target: String },
+    Message { target: String, text: String },
 }
 
 /// A client-side script handed out in a `welcome`.
@@ -687,10 +992,39 @@ pub enum Msg {
     Hello {
         proto: u32,
         name: String,
+        /// Logical world within the server. Missing/empty selects `lobby`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        room: Option<String>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            rename = "roomPassword"
+        )]
+        room_password: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         build: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         token: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        password: Option<String>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            rename = "accountName"
+        )]
+        account_name: Option<String>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            rename = "accountPassword"
+        )]
+        account_password: Option<String>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            rename = "accountRegister"
+        )]
+        account_register: Option<bool>,
     },
     /// Both directions. `src` is set by the server (0 = the server itself).
     Event {
@@ -700,6 +1034,28 @@ pub enum Msg {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         src: Option<u16>,
     },
+    /// Server -> client: an offline private message. Kept until acknowledged.
+    #[serde(rename = "privateMail", rename_all = "camelCase")]
+    PrivateMail {
+        id: String,
+        from: String,
+        text: String,
+        sent_at_ms: u64,
+    },
+    /// Client -> server: confirm a private message was handed to the listener.
+    #[serde(rename = "privateMailAck", rename_all = "camelCase")]
+    PrivateMailAck {
+        id: String,
+    },
+    #[serde(rename = "friendAction")]
+    FriendAction {
+        action: FriendAction,
+    },
+    #[serde(rename = "friendsUpdate")]
+    FriendsUpdate {
+        friends: Vec<FriendEntry>,
+        error: Option<String>,
+    },
     /// client -> server.
     Ping {
         ts: f64,
@@ -708,6 +1064,9 @@ pub enum Msg {
     #[serde(rename_all = "camelCase")]
     Welcome {
         id: u16,
+        /// Normalized room joined by this client.
+        #[serde(default)]
+        room: String,
         /// The name the server accepted, after sanitising.
         name: String,
         server_name: String,
@@ -716,14 +1075,60 @@ pub enum Msg {
         /// Everyone already connected, not including the receiver.
         players: Vec<PlayerInfo>,
         resources: Vec<ClientResource>,
+        /// Process-local token used to attach the optional UDP state channel.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        udp_token: Option<String>,
+        /// Bound UDP port for the optional state channel.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        udp_port: Option<u16>,
         /// How far a player's voice carries, in metres. Absent when the server
         /// relays no voice: a client must then send no `VOICE` frames.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         voice_range: Option<f32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        profile: Option<PlayerProfile>,
     },
     /// server -> client, instead of `welcome`; the connection is closed after it.
     Reject {
         reason: String,
+    },
+    /// Server -> client response to the `rooms` request.
+    Rooms {
+        rooms: Vec<RoomInfo>,
+    },
+    /// client -> server request for the current joinable room directory.
+    #[serde(rename = "roomsRequest")]
+    RoomsRequest {},
+    /// Client to server request to create/update/manage/join rooms.
+    #[serde(rename = "roomAction")]
+    RoomAction {
+        action: RoomAction,
+    },
+    /// Server to client authoritative lobby update or error.
+    #[serde(rename = "roomUpdate")]
+    RoomUpdate {
+        rooms: Vec<RoomInfo>,
+        room: Option<RoomInfo>,
+        error: Option<String>,
+        invite: Option<String>,
+    },
+    #[serde(rename = "partyAction")]
+    PartyAction {
+        action: PartyAction,
+    },
+    #[serde(rename = "partyUpdate")]
+    PartyUpdate {
+        parties: Vec<PartyInfo>,
+        party: Option<PartyInfo>,
+        error: Option<String>,
+        invite: Option<String>,
+    },
+    /// An archived story checkpoint attached to a newly created story room.
+    #[serde(rename = "storyRestore")]
+    StoryRestore {
+        room: String,
+        saved_at_ms: u64,
+        snapshot: serde_json::Value,
     },
     Join {
         id: u16,
@@ -1062,6 +1467,25 @@ mod tests {
     }
 
     #[test]
+    fn channel_voice_frames_keep_the_server_selected_scope() {
+        let payload = [9, 8, 7, 6];
+        let up = encode_voice_channel(VoiceChannel::Party, 501, &payload).unwrap();
+        assert_eq!(
+            decode_voice_channel(&up),
+            Some((VoiceChannel::Party, 501, &payload[..]))
+        );
+        let down = encode_voice_channel_from(42, VoiceChannel::Team, 501, &payload).unwrap();
+        assert_eq!(
+            decode_voice_channel_from(&down),
+            Some((42, VoiceChannel::Team, 501, &payload[..]))
+        );
+        let mut bad_channel = up.clone();
+        bad_channel[1] = 255;
+        assert!(decode_voice_channel(&bad_channel).is_none());
+        assert!(encode_voice_channel(VoiceChannel::Nearby, 1, &[]).is_none());
+    }
+
+    #[test]
     fn a_snapshot_that_does_not_fit_its_baseline_is_malformed() {
         let still = sample();
         let baseline = Baseline {
@@ -1144,15 +1568,22 @@ mod tests {
         let hello = Msg::Hello {
             proto: PROTOCOL_VERSION,
             name: "Alice".into(),
+            room: None,
+            room_password: None,
             build: Some("x".into()),
             token: None,
+            password: None,
+            account_name: None,
+            account_password: None,
+            account_register: None,
         };
         assert_eq!(
             hello.encode(),
-            r#"{"t":"hello","proto":5,"name":"Alice","build":"x"}"#
+            r#"{"t":"hello","proto":7,"name":"Alice","build":"x"}"#
         );
         let welcome = Msg::Welcome {
             id: 2,
+            room: "lobby".into(),
             name: "A".into(),
             server_name: "S".into(),
             tick_rate: 20,
@@ -1160,6 +1591,9 @@ mod tests {
             players: vec![],
             resources: vec![],
             voice_range: None,
+            udp_token: None,
+            udp_port: None,
+            profile: None,
         };
         let json: Value = serde_json::from_str(&welcome.encode()).unwrap();
         assert!(json.get("voiceRange").is_none());

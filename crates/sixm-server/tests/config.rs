@@ -126,6 +126,7 @@ frobnicate 1 2
         cfg.settings,
         Settings {
             port: Some(30125),
+            udp_port: Some(30125),
             host: Some("0.0.0.0".to_string()),
             name: Some("Vice Nights".to_string()),
             max_players: Some(48),
@@ -176,6 +177,14 @@ fn apply_config_settings_stay_unset_unless_configured_sv_port_and_ipv6_endpoint(
         Settings {
             host: Some("::1".to_string()),
             port: Some(4001),
+            ..Settings::default()
+        }
+    );
+    assert_eq!(
+        settings_of("endpoint_add_udp \"[::1]:4003\""),
+        Settings {
+            host: Some("::1".to_string()),
+            udp_port: Some(4003),
             ..Settings::default()
         }
     );
